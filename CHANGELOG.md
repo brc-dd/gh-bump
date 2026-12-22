@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.1](https://github.com/brc-dd/gh-bump/compare/v0.1.0...v0.1.1) (2026-12-22)
+
+### Bug Fixes
+
+- publish draft release after precompiling binaries for immutable releases ([b14599c](https://github.com/brc-dd/gh-bump/commit/b14599ce20b183be2c96e110d9ddca6632e9309bb702a19e117d5e4da5edb9dd))
+
 ## 0.1.0 (2026-12-22)
 
 ### Features
