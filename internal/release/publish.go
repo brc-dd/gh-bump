@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/brc-dd/gh-bump/internal/changelog"
 	"github.com/brc-dd/gh-bump/internal/config"
@@ -23,24 +24,30 @@ type ReleaseAPI interface {
 	CreateTag(ctx context.Context, tag, message, object string) (string, error)
 	CreateRef(ctx context.Context, ref, sha string) error
 	Contains(ctx context.Context, branch, sha string) (bool, error)
+	WorkflowRuns(ctx context.Context, workflow, headSHA string) ([]github.WorkflowRun, error)
 	ReleaseByTag(ctx context.Context, tag string) (*github.Release, error)
 	CreateRelease(ctx context.Context, rel github.NewRelease) (*github.Release, error)
 	UpdateRelease(ctx context.Context, id int64, update github.ReleaseUpdate) (*github.Release, error)
 }
 
 const (
-	readyMarker    = "<!-- gh-bump:ready -->"
-	maxReleaseBody = 120000
+	readyMarker          = "<!-- gh-bump:ready -->"
+	maxReleaseBody       = 120000
+	defaultAppearPoll    = 5 * time.Second
+	defaultWaitPoll      = 15 * time.Second
+	defaultAppearTimeout = 2 * time.Minute
 )
 
 // Releaser tags and publishes releases whose changelog sections have no tag yet.
 type Releaser struct {
-	Git     *git.Repo
-	API     ReleaseAPI
-	Planner *Planner
-	Config  *config.Config
-	Repo    github.Repo
-	Log     io.Writer
+	Git           *git.Repo
+	API           ReleaseAPI
+	Planner       *Planner
+	Config        *config.Config
+	Repo          github.Repo
+	Log           io.Writer
+	PollInterval  time.Duration // optional override for testing
+	AppearTimeout time.Duration // optional override for testing
 }
 
 // ReleaseOptions configures Releaser.Run.
@@ -48,6 +55,8 @@ type ReleaseOptions struct {
 	Base      string
 	Target    string
 	Packages  []string
+	Wait      []string
+	SkipWait  bool
 	SkipHooks bool
 	DryRun    bool
 }
@@ -101,6 +110,7 @@ func (r *Releaser) Run(ctx context.Context, opts ReleaseOptions) ([]PublishedRel
 		head:      head,
 		checkouts: map[string]string{},
 		onBranch:  map[string]bool{},
+		waited:    map[string]bool{},
 	}
 	for _, t := range tags {
 		s.tags = append(s.tags, t.Name)
@@ -165,6 +175,7 @@ type releaseRun struct {
 	scratch   string
 	checkouts map[string]string
 	onBranch  map[string]bool
+	waited    map[string]bool
 	remoteTip string
 }
 
@@ -212,6 +223,16 @@ func (s *releaseRun) releaseBatch(ctx context.Context, tagName, ver string, pars
 			return nil, err
 		}
 		if err := s.verifyOnBranch(ctx, tagName, commit); err != nil {
+			return nil, err
+		}
+	}
+
+	if !s.opts.SkipWait {
+		workflows := primary.Release.Wait
+		if len(s.opts.Wait) > 0 {
+			workflows = s.opts.Wait
+		}
+		if err := s.waitForWorkflows(ctx, workflows, commit); err != nil {
 			return nil, err
 		}
 	}
@@ -429,6 +450,119 @@ func (s *releaseRun) buildReleaseNotes(ctx context.Context, pkgs []config.Packag
 		trimmed = trimmed[:nl]
 	}
 	return perPkg, joinBody([]string{trimmed, footer}), nil
+}
+
+func (s *releaseRun) waitForWorkflows(ctx context.Context, workflows []string, commit string) error {
+	var pending []string
+	for _, wf := range workflows {
+		key := wf + "@" + commit
+		if s.waited[key] {
+			continue
+		}
+		if _, found, err := s.Git.ReadFile(ctx, commit, ".github/workflows/"+wf); err != nil {
+			return err
+		} else if !found {
+			return fmt.Errorf("workflow .github/workflows/%s not found at %s", wf, shortHash(commit))
+		}
+		pending = append(pending, wf)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	selfRunID, _ := strconv.ParseInt(os.Getenv("GITHUB_RUN_ID"), 10, 64)
+	appearTimeout := s.AppearTimeout
+	if appearTimeout <= 0 {
+		appearTimeout = defaultAppearTimeout
+	}
+	appearPoll := s.PollInterval
+	if appearPoll <= 0 {
+		appearPoll = defaultAppearPoll
+	}
+	waitPoll := s.PollInterval
+	if waitPoll <= 0 {
+		waitPoll = defaultWaitPoll
+	}
+
+	started := time.Now()
+	logged := map[string]bool{}
+	remaining := make(map[string]bool, len(pending))
+	for _, wf := range pending {
+		remaining[wf] = true
+	}
+
+	for len(remaining) > 0 {
+		anyMissing := false
+		for _, wf := range pending {
+			if !remaining[wf] {
+				continue
+			}
+			runs, err := s.API.WorkflowRuns(ctx, wf, commit)
+			if err != nil {
+				return err
+			}
+			run, ok := latestBranchRun(runs, selfRunID)
+			if !ok {
+				anyMissing = true
+				if time.Since(started) >= appearTimeout {
+					return fmt.Errorf("workflow %s has no run for %s after %s", wf, shortHash(commit), appearTimeout.Round(time.Second))
+				}
+				if !logged[wf] {
+					s.logf("Waiting for workflow %s on %s...", wf, shortHash(commit))
+					logged[wf] = true
+				}
+				continue
+			}
+			if run.Status != "completed" {
+				if !logged[wf] {
+					s.logf("Waiting for workflow %s on %s (%s): %s", wf, shortHash(commit), run.Status, run.URL)
+					logged[wf] = true
+				}
+				continue
+			}
+			switch run.Conclusion {
+			case "success", "neutral", "skipped":
+				s.logf("Workflow %s passed (%s): %s", wf, run.Conclusion, run.URL)
+				s.waited[wf+"@"+commit] = true
+				delete(remaining, wf)
+			default:
+				return fmt.Errorf("workflow %s failed (%s): %s", wf, run.Conclusion, run.URL)
+			}
+		}
+		if len(remaining) == 0 {
+			return nil
+		}
+		delay := waitPoll
+		if anyMissing {
+			delay = appearPoll
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+// latestBranchRun picks the newest non-PR workflow run for a commit, ignoring
+// the caller's own run ID to prevent self-deadlock.
+func latestBranchRun(runs []github.WorkflowRun, selfRunID int64) (github.WorkflowRun, bool) {
+	var (
+		best  github.WorkflowRun
+		found bool
+	)
+	for _, r := range runs {
+		if (selfRunID != 0 && r.ID == selfRunID) || r.Event == "pull_request" || r.Event == "pull_request_target" {
+			continue
+		}
+		if !found || r.CreatedAt.After(best.CreatedAt) || (r.CreatedAt.Equal(best.CreatedAt) && r.ID > best.ID) {
+			best, found = r, true
+		}
+	}
+	return best, found
 }
 
 func (s *releaseRun) verifyOnBranch(ctx context.Context, tagName, commit string) error {

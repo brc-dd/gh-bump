@@ -85,6 +85,13 @@ func TestClientRESTAndGraphQL(t *testing.T) {
 			})
 		case r.Method == "POST" && r.URL.Path == "/repos/acme/app/git/tags":
 			_ = json.NewEncoder(w).Encode(map[string]any{"sha": strings.Repeat("b", 40)})
+		case r.Method == "GET" && r.URL.Path == "/repos/acme/app/actions/workflows/test.yaml/runs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{{
+					"id": 101, "status": "completed", "conclusion": "success", "event": "push",
+					"html_url": "https://github.com/acme/app/actions/runs/101",
+				}},
+			})
 		case r.Method == "GET" && r.URL.Path == "/repos/acme/app/releases/tags/v1.0.0":
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
@@ -120,5 +127,10 @@ func TestClientRESTAndGraphQL(t *testing.T) {
 	tagSHA, err := c.CreateTag(ctx, "v1.0.0", "v1.0.0", sha)
 	if err != nil || tagSHA != strings.Repeat("b", 40) {
 		t.Fatalf("CreateTag = %q, %v", tagSHA, err)
+	}
+
+	runs, err := c.WorkflowRuns(ctx, "test.yaml", sha)
+	if err != nil || len(runs) != 1 || runs[0].ID != 101 || runs[0].Conclusion != "success" {
+		t.Fatalf("WorkflowRuns = %+v, %v", runs, err)
 	}
 }

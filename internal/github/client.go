@@ -127,6 +127,16 @@ type ReleaseUpdate struct {
 	MakeLatest string
 }
 
+// WorkflowRun describes a GitHub Actions workflow run for a commit.
+type WorkflowRun struct {
+	ID         int64
+	Status     string
+	Conclusion string
+	Event      string
+	URL        string
+	CreatedAt  time.Time
+}
+
 // Options configures NewClient. The zero value uses gh's stored credentials.
 type Options struct {
 	Token     string
@@ -567,6 +577,47 @@ func (c *Client) Contains(ctx context.Context, branch, sha string) (bool, error)
 		return false, fmt.Errorf("github: compare %s with %s: %w", branch, sha, err)
 	}
 	return resp.Status == "ahead" || resp.Status == "identical", nil
+}
+
+// WorkflowRuns lists GitHub Actions runs of workflow (filename or ID) for headSHA.
+func (c *Client) WorkflowRuns(ctx context.Context, workflow, headSHA string) ([]WorkflowRun, error) {
+	q := url.Values{
+		"head_sha": {headSHA},
+		"per_page": {"100"},
+	}
+	var resp struct {
+		WorkflowRuns []struct {
+			ID         int64     `json:"id"`
+			Status     string    `json:"status"`
+			Conclusion string    `json:"conclusion"`
+			Event      string    `json:"event"`
+			HTMLURL    string    `json:"html_url"`
+			CreatedAt  time.Time `json:"created_at"`
+		} `json:"workflow_runs"`
+	}
+	path := c.repoPath("actions", "workflows", url.PathEscape(workflow), "runs") + "?" + q.Encode()
+	err := c.rest.DoWithContext(ctx, "GET", path, nil, &resp)
+	if isHTTPStatus(err, 404) {
+		return nil, fmt.Errorf("github: workflow %q not found", workflow)
+	}
+	if isHTTPStatus(err, 403) {
+		return nil, fmt.Errorf("github: list runs for %s: %w (ensure the workflow has 'actions: read' permission)", workflow, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("github: list runs for %s: %w", workflow, err)
+	}
+	out := make([]WorkflowRun, len(resp.WorkflowRuns))
+	for i, r := range resp.WorkflowRuns {
+		out[i] = WorkflowRun{
+			ID:         r.ID,
+			Status:     r.Status,
+			Conclusion: r.Conclusion,
+			Event:      r.Event,
+			URL:        r.HTMLURL,
+			CreatedAt:  r.CreatedAt,
+		}
+	}
+	return out, nil
 }
 
 type restPull struct {

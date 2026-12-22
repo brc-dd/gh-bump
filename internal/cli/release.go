@@ -15,6 +15,8 @@ type releaseFlags struct {
 	base      string
 	to        string
 	packages  []string
+	wait      []string
+	skipWait  bool
 	skipHooks bool
 	dryRun    bool
 	format    string
@@ -45,9 +47,12 @@ resumed automatically.`,
 	f.StringVar(&flags.base, "base", "", "Base `branch` to release from (default: current branch)")
 	f.StringVar(&flags.to, "to", "", "Target `revision` (default: HEAD)")
 	f.StringArrayVar(&flags.packages, "package", nil, "Filter to package `name` or path (repeatable)")
+	f.StringArrayVar(&flags.wait, "wait", nil, "Wait for GitHub Actions `workflow` file to succeed on the release commit (repeatable)")
+	f.BoolVar(&flags.skipWait, "skip-wait", false, "Skip waiting for configured release.wait workflows")
 	f.BoolVar(&flags.skipHooks, "skip-hooks", false, "Skip post_tag hooks")
 	f.BoolVar(&flags.dryRun, "dry-run", false, "Preview without tagging or publishing")
 	f.StringVar(&flags.format, "format", "text", "Output `format`: text or json")
+	cmd.MarkFlagsMutuallyExclusive("wait", "skip-wait")
 	return cmd
 }
 
@@ -78,6 +83,8 @@ func runRelease(cmd *cobra.Command, env Env, flags releaseFlags) error {
 		Base:      base,
 		Target:    flags.to,
 		Packages:  flags.packages,
+		Wait:      flags.wait,
+		SkipWait:  flags.skipWait,
 		SkipHooks: flags.skipHooks,
 		DryRun:    flags.dryRun,
 	})
@@ -120,17 +127,17 @@ func runRelease(cmd *cobra.Command, env Env, flags releaseFlags) error {
 		outputs = []string{"ready", fmt.Sprint(len(published) > 0), "releases", string(encoded)}
 	} else {
 		outputs = []string{"released", fmt.Sprint(len(published) > 0), "releases", string(encoded)}
-		if len(published) > 0 {
-			first := published[0]
-			outputs = append(outputs,
-				"tag", first.Tag,
-				"version", first.Version,
-				"channel", first.Channel,
-				"latest", fmt.Sprint(first.Latest),
-			)
-			if first.ID != 0 {
-				outputs = append(outputs, "release_id", fmt.Sprint(first.ID))
-			}
+	}
+	if len(published) > 0 {
+		first := published[0]
+		outputs = append(outputs,
+			"tag", first.Tag,
+			"version", first.Version,
+			"channel", first.Channel,
+			"latest", fmt.Sprint(first.Latest),
+		)
+		if first.ID != 0 {
+			outputs = append(outputs, "release_id", fmt.Sprint(first.ID))
 		}
 	}
 	return errors.Join(runErr, setOutputs(outputs...))

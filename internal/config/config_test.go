@@ -85,6 +85,8 @@ func TestParseValidationErrors(t *testing.T) {
 		{"self depends_on", "packages:\n  a:\n    depends_on: [a]\n", "cannot depend on itself"},
 		{"cycle depends_on", "packages:\n  a:\n    depends_on: [b]\n  b:\n    depends_on: [a]\n", "dependency cycle"},
 		{"tag_prefix on linked group", "packages:\n  a: {}\n  b: {}\ngroups:\n  - name: g\n    mode: linked\n    tag_prefix: v\n    packages: [a, b]\n", "only allowed on fixed groups"},
+		{"invalid wait workflow path", "release:\n  wait: [.github/workflows/test.yaml]\n", "must be a workflow filename"},
+		{"duplicate wait workflow", "release:\n  wait: [test.yaml, test.yaml]\n", "duplicate workflow"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -22,16 +22,17 @@ import (
 
 // fakeAPI is a minimal, self-contained in-memory GitHub fake for lifecycle tests.
 type fakeAPI struct {
-	refs       map[string]string
-	tagObjs    map[string]string // tag object SHA -> commit SHA
-	trees      map[string][]github.TreeEntry
-	blobs      map[string][]byte
-	pulls      []*github.PullRequest
-	releases   []*github.Release
-	ops        []string
-	nextPR     int
-	nextRelID  int64
-	nextObjSeq int
+	refs         map[string]string
+	tagObjs      map[string]string // tag object SHA -> commit SHA
+	trees        map[string][]github.TreeEntry
+	blobs        map[string][]byte
+	pulls        []*github.PullRequest
+	releases     []*github.Release
+	workflowRuns func(workflow, sha string) ([]github.WorkflowRun, error)
+	ops          []string
+	nextPR       int
+	nextRelID    int64
+	nextObjSeq   int
 }
 
 func newFakeAPI() *fakeAPI {
@@ -98,6 +99,12 @@ func (f *fakeAPI) CreateCommit(_ context.Context, _, _ string, _ []string) (stri
 	return f.nextOID("cmit"), nil
 }
 func (f *fakeAPI) Contains(_ context.Context, _, _ string) (bool, error) { return true, nil }
+func (f *fakeAPI) WorkflowRuns(_ context.Context, workflow, sha string) ([]github.WorkflowRun, error) {
+	if f.workflowRuns != nil {
+		return f.workflowRuns(workflow, sha)
+	}
+	return nil, nil
+}
 func (f *fakeAPI) FindPull(_ context.Context, head, base string) (*github.PullRequest, error) {
 	for _, p := range f.pulls {
 		if p.State == "open" && p.HeadRef == head && p.BaseRef == base {
@@ -463,6 +470,78 @@ groups:
 	}
 	if len(api2.releases) != 1 || !strings.Contains(api2.releases[0].Body, "**Full Changelog**: https://github.com/acme/mdit/compare/v1.0.0...v1.1.0") {
 		t.Errorf("unexpected shared-tag GitHub release: %+v", api2.releases)
+	}
+}
+
+func TestReleaseWaitWorkflows(t *testing.T) {
+	ctx := context.Background()
+	repo, dir := setupRepo(t)
+	writeFile(t, filepath.Join(dir, ".github/workflows/test.yaml"), "name: Test\n")
+	writeFile(t, filepath.Join(dir, "CHANGELOG.md"), "# Changelog\n\n## 1.0.0 (2026-07-01)\n\n### Features\n\n- init\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "chore: release v1.0.0")
+	head, _ := repo.Resolve(ctx, "HEAD")
+
+	t.Setenv("GITHUB_RUN_ID", "999")
+
+	// Sequence: 1st poll has only a PR run + self run (ignored) -> 2nd poll in_progress -> 3rd poll completed/success.
+	calls := 0
+	api := newFakeAPI()
+	api.refs["heads/main"] = head
+	api.workflowRuns = func(wf, sha string) ([]github.WorkflowRun, error) {
+		calls++
+		switch calls {
+		case 1:
+			return []github.WorkflowRun{
+				{ID: 999, Status: "in_progress", Event: "push"},
+				{ID: 50, Status: "completed", Conclusion: "success", Event: "pull_request"},
+			}, nil
+		case 2:
+			return []github.WorkflowRun{
+				{ID: 100, Status: "in_progress", Event: "push", URL: "https://github.com/acme/app/actions/runs/100"},
+			}, nil
+		default:
+			return []github.WorkflowRun{
+				{ID: 100, Status: "completed", Conclusion: "success", Event: "push", URL: "https://github.com/acme/app/actions/runs/100"},
+			}, nil
+		}
+	}
+
+	cfg := &config.Config{Release: config.Release{Wait: []string{"test.yaml"}}}
+	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "app"}}
+	releaser := &release.Releaser{
+		Git: repo, API: api, Planner: planner, Config: cfg,
+		Repo:          github.Repo{Owner: "acme", Name: "app"},
+		PollInterval:  time.Millisecond,
+		AppearTimeout: time.Second,
+	}
+
+	pubs, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main", DryRun: true})
+	if err != nil || len(pubs) != 1 || calls < 3 {
+		t.Fatalf("dry-run wait = %+v, calls=%d, err=%v", pubs, calls, err)
+	}
+
+	// Failing workflow aborts release before tagging.
+	api.workflowRuns = func(wf, sha string) ([]github.WorkflowRun, error) {
+		return []github.WorkflowRun{
+			{ID: 200, Status: "completed", Conclusion: "failure", Event: "push", URL: "https://github.com/acme/app/actions/runs/200"},
+		}, nil
+	}
+	if _, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main"}); err == nil || !strings.Contains(err.Error(), "workflow test.yaml failed") {
+		t.Fatalf("expected workflow failure error, got %v", err)
+	}
+	if _, tagged := api.refs["tags/v1.0.0"]; tagged {
+		t.Fatal("tag must not be created when waited workflow fails")
+	}
+
+	// Missing workflow file fails fast.
+	if _, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main", Wait: []string{"missing.yaml"}}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing workflow error, got %v", err)
+	}
+
+	// SkipWait bypasses failing workflow.
+	if pubs, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main", SkipWait: true, DryRun: true}); err != nil || len(pubs) != 1 {
+		t.Fatalf("SkipWait = %+v, err=%v", pubs, err)
 	}
 }
 

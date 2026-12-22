@@ -114,11 +114,12 @@ type PullRequest struct {
 
 // Release configures tagging and GitHub release publication.
 type Release struct {
-	Draft              bool   `yaml:"draft"`
-	Latest             *bool  `yaml:"latest"`
-	Channel            string `yaml:"channel"`
-	DiscussionCategory string `yaml:"discussion_category"`
-	SkipGitHubRelease  bool   `yaml:"skip_github_release"`
+	Draft              bool     `yaml:"draft"`
+	Latest             *bool    `yaml:"latest"`
+	Channel            string   `yaml:"channel"`
+	Wait               []string `yaml:"wait"`
+	DiscussionCategory string   `yaml:"discussion_category"`
+	SkipGitHubRelease  bool     `yaml:"skip_github_release"`
 }
 
 // Branches is an ordered list of branch glob overrides.
@@ -582,12 +583,7 @@ func (c *Config) validate() error {
 	validateFiles(add, "extra_files", c.ExtraFiles)
 	validateHooks(add, "hooks", c.Hooks)
 	c.validatePullRequest(add)
-	if strings.ContainsAny(c.Release.DiscussionCategory, "\r\n") {
-		add("release.discussion_category: must be a single line")
-	}
-	if strings.ContainsAny(c.Release.Channel, " \t\r\n") {
-		add("release.channel: %q must not contain whitespace", c.Release.Channel)
-	}
+	validateRelease(add, "release", c.Release)
 	c.validatePackagesAndGroups(add)
 	return errors.Join(errs...)
 }
@@ -726,6 +722,26 @@ func validateHooks(add func(string, ...any), key string, hooks Hooks) {
 	}
 }
 
+func validateRelease(add func(string, ...any), key string, rel Release) {
+	if strings.ContainsAny(rel.DiscussionCategory, "\r\n") {
+		add("%s.discussion_category: must be a single line", key)
+	}
+	if strings.ContainsAny(rel.Channel, " \t\r\n") {
+		add("%s.channel: %q must not contain whitespace", key, rel.Channel)
+	}
+	seen := map[string]bool{}
+	for i, wf := range rel.Wait {
+		if wf == "" || strings.ContainsAny(wf, "/\\ \t\r\n") || wf == "." || wf == ".." {
+			add("%s.wait[%d]: %q must be a workflow filename (e.g. test.yaml)", key, i, wf)
+			continue
+		}
+		if seen[wf] {
+			add("%s.wait[%d]: duplicate workflow %q", key, i, wf)
+		}
+		seen[wf] = true
+	}
+}
+
 func (c *Config) validatePullRequest(add func(string, ...any)) {
 	pr := c.PullRequest
 	if pr.Branch != "" {
@@ -792,8 +808,8 @@ func (c *Config) validatePackagesAndGroups(add func(string, ...any)) {
 		if entry.Hooks != nil {
 			validateHooks(add, at+".hooks", *entry.Hooks)
 		}
-		if entry.Release != nil && strings.ContainsAny(entry.Release.Channel, " \t\r\n") {
-			add("%s.release.channel: %q must not contain whitespace", at, entry.Release.Channel)
+		if entry.Release != nil {
+			validateRelease(add, at+".release", *entry.Release)
 		}
 		for i, p := range entry.Paths {
 			if strings.TrimSpace(p) == "" {

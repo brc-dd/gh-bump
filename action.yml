@@ -40,16 +40,16 @@ outputs:
     description: JSON array of releases made or ready.
     value: ${{ steps.run.outputs.releases }}
   tag:
-    description: Tag of the first release made.
+    description: Tag of the first release made or ready.
     value: ${{ steps.run.outputs.tag }}
   version:
-    description: Version of the first release made.
+    description: Version of the first release made or ready.
     value: ${{ steps.run.outputs.version }}
   channel:
-    description: Distribution channel of the first release (e.g. latest, latest-1, rc).
+    description: Distribution channel of the first release made or ready (e.g. latest, latest-1, rc).
     value: ${{ steps.run.outputs.channel }}
   latest:
-    description: '"true" when the first release is the newest stable release of its package.'
+    description: '"true" when the first release made or ready is the newest stable release of its package.'
     value: ${{ steps.run.outputs.latest }}
   release-id:
     description: GitHub Release ID of the first release made.
