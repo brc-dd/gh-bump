@@ -48,9 +48,10 @@ jobs:
     outputs:
       ready: ${{ steps.plan.outputs.ready }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install gh-bump
         run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}
       - id: plan
@@ -71,9 +72,10 @@ jobs:
       released: ${{ steps.release.outputs.released }}
       releases: ${{ steps.release.outputs.releases }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install gh-bump
         run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}
       - id: release
@@ -94,11 +96,12 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      pr-number: ${{ steps.pr.outputs.pr_number }}
+      pr-number: ${{ steps.pr.outputs.pr-number }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
       - name: Install gh-bump
         run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}

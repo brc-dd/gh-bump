@@ -96,17 +96,18 @@ runs:
         ARGS: ${{ inputs.args }}
       run: |
         set -o noglob
+        read -r -a extra_args <<< "$ARGS"
         case "$COMMAND" in
           release)
-            gh bump release $ARGS
+            gh bump release "${extra_args[@]}"
             ;;
           pr)
-            gh bump pr $ARGS
+            gh bump pr "${extra_args[@]}"
             ;;
           auto)
             status=0
-            gh bump release $ARGS || status=$?
-            gh bump pr $ARGS || status=$?
+            gh bump release "${extra_args[@]}" || status=$?
+            gh bump pr "${extra_args[@]}" || status=$?
             exit "$status"
             ;;
           *)
