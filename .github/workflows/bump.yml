@@ -8,11 +8,11 @@ on:
         type: string
         default: ""
       version:
-        description: Pin gh-bump extension version (default: latest release).
+        description: "Pin gh-bump extension version (default: latest release)."
         type: string
         default: ""
       branch:
-        description: Configured pull_request.branch prefix (default: gh-bump/release).
+        description: "Configured pull_request.branch prefix (default: gh-bump/release)."
         type: string
         default: gh-bump/release
       runs-on:
@@ -48,7 +48,7 @@ jobs:
     outputs:
       ready: ${{ steps.plan.outputs.ready }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Install gh-bump
@@ -71,7 +71,7 @@ jobs:
       released: ${{ steps.release.outputs.released }}
       releases: ${{ steps.release.outputs.releases }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Install gh-bump
@@ -96,7 +96,7 @@ jobs:
     outputs:
       pr-number: ${{ steps.pr.outputs.pr_number }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
