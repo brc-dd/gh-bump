@@ -62,7 +62,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
-      - uses: brc-dd/gh-bump@v0.1.3
+      - uses: brc-dd/gh-bump@v0.2.0
         with:
           command: ${{ github.event_name == 'pull_request' && 'pr' || 'auto' }}
 ```
@@ -305,7 +305,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: check
-        uses: brc-dd/gh-bump@v0.1.3
+        uses: brc-dd/gh-bump@v0.2.0
         with:
           command: release
           release-args: --dry-run
@@ -331,7 +331,7 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: brc-dd/gh-bump@v0.1.3
+      - uses: brc-dd/gh-bump@v0.2.0
         with:
           command: release
 
@@ -354,7 +354,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: brc-dd/gh-bump@v0.1.3
+      - uses: brc-dd/gh-bump@v0.2.0
         with:
           command: pr
           pr-args: ${{ inputs.bump != '' && format('--bump {0}', inputs.bump) || '' }}
