@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.3](https://github.com/brc-dd/gh-bump/compare/v0.1.2...v0.1.3) (2026-12-22)
+
+### Bug Fixes
+
+- match draft releases by name and send tag_name when publishing ([d8fcf99](https://github.com/brc-dd/gh-bump/commit/d8fcf9913a4359f058741f9d1e8131e8a2093140f844ac343986842f984c7503))
+
 ## [0.1.2](https://github.com/brc-dd/gh-bump/compare/v0.1.1...v0.1.2) (2026-12-22)
 
 ### Bug Fixes
