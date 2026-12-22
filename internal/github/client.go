@@ -180,8 +180,6 @@ func NewClient(repo Repo, opts Options) (*Client, error) {
 	}, nil
 }
 
-// --- GraphQL commit enrichment ---
-
 const commitFragment = `
 fragment C on Commit {
   oid
@@ -389,8 +387,6 @@ func (n *gqlCommitNode) toCommit(hash string, repo Repo) Commit {
 	return out
 }
 
-// --- REST helpers & Git Data API ---
-
 func (c *Client) repoPath(parts ...string) string {
 	return "repos/" + url.PathEscape(c.repo.Owner) + "/" + url.PathEscape(c.repo.Name) + "/" + strings.Join(parts, "/")
 }
@@ -554,8 +550,6 @@ func (c *Client) Contains(ctx context.Context, branch, sha string) (bool, error)
 	}
 	return resp.Status == "ahead" || resp.Status == "identical", nil
 }
-
-// --- Pull Requests ---
 
 type restPull struct {
 	Number         int     `json:"number"`
@@ -738,8 +732,6 @@ func (c *Client) Comment(ctx context.Context, number int, body string) error {
 	}
 	return nil
 }
-
-// --- Releases ---
 
 type restRelease struct {
 	ID         int64   `json:"id"`

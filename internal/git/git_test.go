@@ -64,7 +64,6 @@ func TestRepoLogTagsAndWorktree(t *testing.T) {
 	if err := repo.CreateTag(ctx, "v0.1.0", head); err != nil {
 		t.Fatal(err)
 	}
-	// Idempotent tag on same commit.
 	if err := repo.CreateTag(ctx, "v0.1.0", head); err != nil {
 		t.Fatalf("idempotent CreateTag failed: %v", err)
 	}
@@ -83,7 +82,6 @@ func TestRepoLogTagsAndWorktree(t *testing.T) {
 		t.Fatalf("Tags = %+v, %v", tags, err)
 	}
 
-	// Scratch worktree diff.
 	wtDir := filepath.Join(t.TempDir(), "wt")
 	wt, err := repo.AddWorktree(ctx, wtDir, "HEAD")
 	if err != nil {

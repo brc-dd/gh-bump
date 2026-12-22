@@ -533,7 +533,7 @@ func (c *Config) validateSections(add func(string, ...any)) {
 func (c *Config) validateVersioning(add func(string, ...any)) {
 	v := c.Versioning
 	if v.Initial != "" {
-		if init, err := version.Parse(v.Initial); err != nil || init.IsPrerelease() || init.Build != "" {
+		if parsed, err := version.Parse(v.Initial); err != nil || parsed.IsPrerelease() || parsed.Build != "" {
 			add("versioning.initial: %q must be a plain semantic version such as 0.1.0", v.Initial)
 		}
 	}

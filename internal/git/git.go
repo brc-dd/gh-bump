@@ -166,13 +166,9 @@ func (r *Repo) IsAncestor(ctx context.Context, ancestor, descendant string) (boo
 
 // Commit is a raw commit returned by git log.
 type Commit struct {
-	Hash        string
-	Parents     []string
-	AuthorName  string
-	AuthorEmail string
-	AuthorDate  time.Time
-	CommitDate  time.Time
-	Message     string
+	Hash    string
+	Parents []string
+	Message string
 }
 
 // LogOptions configures Repo.Log.
@@ -181,12 +177,11 @@ type LogOptions struct {
 	Exclude      []string
 	Paths        []string
 	ExcludePaths []string
-	FirstParent  bool
 }
 
 const (
-	logFormat = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%cI%x00%B"
-	logFields = 7
+	logFormat = "%H%x00%P%x00%B"
+	logFields = 3
 )
 
 // Log lists commits matching opts, newest first in topological order.
@@ -203,9 +198,6 @@ func (r *Repo) Log(ctx context.Context, opts LogOptions) ([]Commit, error) {
 	args := []string{
 		"log", "-z", "--format=" + logFormat,
 		"--topo-order", "--no-show-signature", "--no-color", "--encoding=UTF-8",
-	}
-	if opts.FirstParent {
-		args = append(args, "--first-parent")
 	}
 	if len(opts.Paths)+len(opts.ExcludePaths) > 0 {
 		args = append(args, "--full-history", "--parents")
@@ -261,10 +253,9 @@ func (r *Repo) HasCommits(ctx context.Context, rev string, exclude []string) (bo
 
 // Tag is a git tag pointing (directly or via tag object) to a commit.
 type Tag struct {
-	Name      string
-	Commit    string
-	Date      time.Time
-	Annotated bool
+	Name   string
+	Commit string
+	Date   time.Time
 }
 
 const tagFormat = "%(refname:strip=2)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso-strict)%00%(*committerdate:iso-strict)"
@@ -295,7 +286,6 @@ func (r *Repo) Tags(ctx context.Context, mergedInto string) ([]Tag, error) {
 			t.Commit = f[2]
 		case f[1] == "tag" && f[3] == "commit":
 			t.Commit = f[4]
-			t.Annotated = true
 		default:
 			continue
 		}
@@ -415,22 +405,10 @@ func parseLog(out []byte) ([]Commit, error) {
 	commits := make([]Commit, 0, len(fields)/logFields)
 	for i := 0; i < len(fields); i += logFields {
 		f := fields[i : i+logFields]
-		ad, err := time.Parse(time.RFC3339, f[4])
-		if err != nil {
-			return nil, fmt.Errorf("git log %s author date: %w", f[0], err)
-		}
-		cd, err := time.Parse(time.RFC3339, f[5])
-		if err != nil {
-			return nil, fmt.Errorf("git log %s commit date: %w", f[0], err)
-		}
 		commits = append(commits, Commit{
-			Hash:        f[0],
-			Parents:     strings.Fields(f[1]),
-			AuthorName:  f[2],
-			AuthorEmail: f[3],
-			AuthorDate:  ad,
-			CommitDate:  cd,
-			Message:     strings.TrimRight(f[6], "\r\n"),
+			Hash:    f[0],
+			Parents: strings.Fields(f[1]),
+			Message: strings.TrimRight(f[2], "\r\n"),
 		})
 	}
 	return commits, nil

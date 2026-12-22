@@ -195,7 +195,7 @@ func renderBreakingItem(repo github.Repo, e *Entry, note string) renderedItem {
 	lines := strings.Split(strings.Trim(rewritten, "\n"), "\n")
 	if e.Scope != "" {
 		scope := "**" + escapeInline(e.Scope+":") + "**"
-		if len(lines) > 0 && !startsBlock(lines[0]) {
+		if !startsBlock(lines[0]) {
 			lines[0] = scope + " " + lines[0]
 		} else {
 			lines = append([]string{scope, ""}, lines...)
@@ -360,7 +360,6 @@ var autolinkRe = regexp.MustCompile(
 func findAutolinks(repo github.Repo, s string) []autolinkMatch {
 	var out []autolinkMatch
 	for _, loc := range autolinkRe.FindAllStringSubmatchIndex(s, -1) {
-		// Find the actual start of the matched token (skipping the leading boundary char).
 		var start, end int
 		var label, url string
 
@@ -382,7 +381,6 @@ func findAutolinks(repo github.Repo, s string) []autolinkMatch {
 
 		case loc[6] >= 0: // #num or GH-num
 			end = loc[7]
-			// Token starts at '#' or 'G'/'g' right before digits.
 			if loc[6] >= 1 && s[loc[6]-1] == '#' {
 				start = loc[6] - 1
 			} else {

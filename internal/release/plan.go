@@ -272,7 +272,6 @@ func (p *Planner) applyGroups(ctx context.Context, cfg *config.Config, pkgByPath
 			if due && existing.Version() == maxVer.String() {
 				continue
 			}
-			// Re-plan member at the synchronized group version.
 			po := p.workspacePlanOpts(cfg, pkg, opts)
 			po.Tag = TagPrefix(pkg, tagNames) + maxVer.String()
 			po.Bump = version.None

@@ -450,8 +450,6 @@ func (r *Releaser) logf(format string, args ...any) {
 	}
 }
 
-// --- Shared pending-release discovery & simple stale check ---
-
 type pendingRelease struct {
 	Tag     string
 	Version string
@@ -488,7 +486,6 @@ func locatePending(ctx context.Context, repo *git.Repo, api pullLookupAPI, plann
 	}
 	p := &pendingRelease{Tag: tagName, Version: ver, Commit: head}
 
-	// Find contiguous recent commits touching the changelog where newest == ver.
 	history, err := repo.History(ctx, head, pkg.ChangelogFile, 50)
 	if err != nil {
 		return nil, err
@@ -511,13 +508,11 @@ func locatePending(ctx context.Context, repo *git.Repo, api pullLookupAPI, plann
 		return p, nil
 	}
 
-	// Default to the earliest commit that introduced ver.
 	p.Commit = run[len(run)-1]
 	if api == nil || planner == nil {
 		return p, nil
 	}
 
-	// Check recent changelog commits (most recent first) for a merged release PR.
 	var (
 		closed []github.PullRequest
 		listed bool
@@ -561,7 +556,6 @@ func locatePending(ctx context.Context, repo *git.Repo, api pullLookupAPI, plann
 		return p, nil
 	}
 
-	// Verify the PR base is still an ancestor and no user-facing commits landed in between.
 	ok, err := repo.IsAncestor(ctx, prBase, p.Commit)
 	if err != nil {
 		return nil, err

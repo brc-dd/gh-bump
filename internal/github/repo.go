@@ -35,9 +35,6 @@ func (r Repo) URL() string {
 // CommitURL returns the web URL for a commit.
 func (r Repo) CommitURL(hash string) string { return r.URL() + "/commit/" + url.PathEscape(hash) }
 
-// PullURL returns the web URL for a pull request.
-func (r Repo) PullURL(number int) string { return r.URL() + "/pull/" + strconv.Itoa(number) }
-
 // IssueURL returns the web URL for an issue (GitHub redirects PR numbers).
 func (r Repo) IssueURL(number int) string { return r.URL() + "/issues/" + strconv.Itoa(number) }
 

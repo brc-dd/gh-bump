@@ -29,7 +29,6 @@ func TestParseConventional(t *testing.T) {
 }
 
 func TestParseEdgeCases(t *testing.T) {
-	// Bang without footer uses subject as breaking note.
 	c, ok := commit.Parse("refactor(*): change signature!")
 	if !ok || c.Scope != "" || c.IsBreaking() {
 		t.Fatalf("unexpected parse for wildcard scope: %+v, %v", c, ok)
@@ -40,13 +39,11 @@ func TestParseEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected bang parse: %+v, %v", c, ok)
 	}
 
-	// Release-As footer.
 	c, ok = commit.Parse("chore: prepare v1\n\nRelease-As: v1.0.0")
 	if !ok || c.ReleaseAs != "1.0.0" {
 		t.Fatalf("ReleaseAs = %q, want 1.0.0", c.ReleaseAs)
 	}
 
-	// Code block and HTML comments do not trigger footers or references.
 	msg := "feat: add docs\n\n<!-- Closes #99 -->\n```text\nBREAKING CHANGE: not real\nCloses #88\n```\nCloses #12"
 	c, ok = commit.Parse(msg)
 	if !ok {
@@ -59,7 +56,6 @@ func TestParseEdgeCases(t *testing.T) {
 		t.Errorf("References = %+v, want [#12]", c.References)
 	}
 
-	// Non-conventional commits return false.
 	for _, raw := range []string{"", "   \n", "Merge branch 'main'", "feat:   "} {
 		if _, ok := commit.Parse(raw); ok {
 			t.Errorf("Parse(%q) = true, want false", raw)

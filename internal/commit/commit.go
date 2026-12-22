@@ -182,11 +182,9 @@ func parseRevert(header, reverted string, pr int, sha string, bodyLines []string
 }
 
 func matchRevert(title, sha string) (string, bool) {
-	// Git default: `Revert "<header>"`
 	if hasPrefixFold(title, `revert "`) && len(title) >= len(`revert "`)+2 && strings.HasSuffix(title, `"`) {
 		return title[len(`revert "`) : len(title)-1], true
 	}
-	// Conventional revert: `revert: <header>` (when <header> is conventional or body has a reverted SHA).
 	if hasPrefixFold(title, "revert: ") && len(title) > len("revert: ") {
 		rest := title[len("revert: "):]
 		if len(rest) >= 2 && rest[0] == '"' && rest[len(rest)-1] == '"' {
@@ -233,8 +231,6 @@ func revertedSHA(body []string) string {
 	return ""
 }
 
-// normalize strips invisible control/bidi characters, normalizes line endings,
-// trims leading/trailing blank lines, and trims trailing space on the header.
 func normalize(message string) []string {
 	s := strings.Map(func(r rune) rune {
 		if isInvisible(r) {

@@ -108,8 +108,10 @@ func runRelease(cmd *cobra.Command, env Env, flags releaseFlags) error {
 	if err != nil {
 		return errors.Join(runErr, err)
 	}
-	outputs := []string{"ready", fmt.Sprint(len(published) > 0), "releases", string(encoded)}
-	if !flags.dryRun {
+	var outputs []string
+	if flags.dryRun {
+		outputs = []string{"ready", fmt.Sprint(len(published) > 0), "releases", string(encoded)}
+	} else {
 		outputs = []string{"released", fmt.Sprint(len(published) > 0), "releases", string(encoded)}
 		if len(published) > 0 {
 			first := published[0]

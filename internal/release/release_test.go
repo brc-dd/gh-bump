@@ -247,7 +247,6 @@ func TestPRAndReleaseFullLifecycle(t *testing.T) {
 	}
 	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "app"}}
 
-	// 1. Open release PR.
 	var prLog bytes.Buffer
 	prRunner := &release.PRRunner{Git: repo, API: api, Planner: planner, Config: cfg, Log: &prLog}
 	prRes, err := prRunner.Run(ctx, release.PROptions{
@@ -275,7 +274,6 @@ func TestPRAndReleaseFullLifecycle(t *testing.T) {
 	api.pulls[0].Merged = true
 	api.pulls[0].MergeCommit = mergeSHA
 
-	// 2. Run release.
 	var relLog bytes.Buffer
 	releaser := &release.Releaser{
 		Git: repo, API: api, Planner: planner, Config: cfg,
@@ -354,7 +352,6 @@ func TestMonorepoFixedGroupAndReleaseAs(t *testing.T) {
 	runGit(t, dir, "tag", "core@1.0.0")
 	runGit(t, dir, "tag", "cli@1.0.0")
 
-	// Only core changes, with a breaking change + Release-As: 2.0.0.
 	writeFile(t, filepath.Join(dir, "packages/core/index.js"), "export const a = 2\n")
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "feat: new api\n\nRelease-As: 2.0.0")
@@ -515,29 +512,25 @@ func TestPRLabelIdempotencyAndCloseOnRevert(t *testing.T) {
 	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "app"}}
 	prRunner := &release.PRRunner{Git: repo, API: api, Planner: planner, Config: cfg}
 
-	// 1. Create PR.
 	res, err := prRunner.Run(ctx, release.PROptions{Base: "main", Now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)})
 	if err != nil || res.Action != release.ActionCreated || res.Releases[0].Tag() != "v0.1.1" {
-		t.Fatalf("step 1 = %+v, %v", res, err)
+		t.Fatalf("create PR = %+v, %v", res, err)
 	}
-	// 2. Re-run with no changes -> ActionUnchanged.
 	res, err = prRunner.Run(ctx, release.PROptions{Base: "main", Now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)})
 	if err != nil || res.Action != release.ActionUnchanged {
-		t.Fatalf("step 2 = %s, %v; want unchanged", res.Action, err)
+		t.Fatalf("idempotent PR = %s, %v; want unchanged", res.Action, err)
 	}
-	// 3. Add bump:major label -> updates PR to v1.0.0.
 	api.pulls[0].Labels = append(api.pulls[0].Labels, "bump:major")
 	res, err = prRunner.Run(ctx, release.PROptions{Base: "main", Now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)})
 	if err != nil || res.Action != release.ActionUpdated || res.Releases[0].Tag() != "v1.0.0" {
-		t.Fatalf("step 3 = %s %v, %v; want updated v1.0.0", res.Action, res.Releases, err)
+		t.Fatalf("labeled PR = %s %v, %v; want updated v1.0.0", res.Action, res.Releases, err)
 	}
-	// 4. Revert the fix commit -> closes the PR.
 	api.pulls[0].Labels = []string{"release"}
 	runGit(t, dir, "revert", "--no-edit", fixSHA)
 	revSHA, _ := repo.Resolve(ctx, "HEAD")
 	api.refs["heads/main"] = revSHA
 	res, err = prRunner.Run(ctx, release.PROptions{Base: "main"})
 	if err != nil || res.Action != release.ActionClosed || api.pulls[0].State != "closed" {
-		t.Fatalf("step 4 = %s state=%s, %v; want closed", res.Action, api.pulls[0].State, err)
+		t.Fatalf("reverted PR = %s state=%s, %v; want closed", res.Action, api.pulls[0].State, err)
 	}
 }

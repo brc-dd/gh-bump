@@ -96,7 +96,7 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      pr-number: ${{ steps.pr.outputs.pr-number }}
+      pr-number: ${{ steps.pr.outputs.pr_number }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:

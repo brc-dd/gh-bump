@@ -122,7 +122,6 @@ func TestSpliceAndExtract(t *testing.T) {
 		t.Fatalf("Newest after stable = %q, %v; want 1.1.0", newest, ok)
 	}
 
-	// Notes for 1.1.0 includes nested pre-release.
 	notes, ok := changelog.Notes(doc, "1.1.0")
 	if !ok || !strings.Contains(notes, "1.1.0-rc.0") {
 		t.Errorf("Notes(1.1.0) missing rc:\n%s", notes)
@@ -134,7 +133,6 @@ func TestSpliceAndExtract(t *testing.T) {
 		t.Errorf("expected rc promoted back to depth 2:\n%s", removed)
 	}
 
-	// Idempotent re-splice.
 	again := changelog.Splice(doc, []changelog.Section{stable})
 	if again != doc {
 		t.Errorf("re-splice not idempotent:\n--- got ---\n%s\n--- want ---\n%s", again, doc)

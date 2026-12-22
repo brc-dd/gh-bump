@@ -87,7 +87,6 @@ func TestVersionAndChangelogCommands(t *testing.T) {
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "feat: add x (#5)")
 
-	// gh bump version
 	out, _, err := runCLI(t, dir, testEnv(), "version")
 	if err != nil {
 		t.Fatalf("version: %v", err)
@@ -96,7 +95,6 @@ func TestVersionAndChangelogCommands(t *testing.T) {
 		t.Errorf("version = %q, want 0.2.0", out)
 	}
 
-	// gh bump version --write --format json
 	out, _, err = runCLI(t, dir, testEnv(), "version", "--write", "--format", "json")
 	if err != nil {
 		t.Fatalf("version --write: %v", err)
@@ -110,7 +108,6 @@ func TestVersionAndChangelogCommands(t *testing.T) {
 		t.Errorf("package.json not updated:\n%s", pkgJSON)
 	}
 
-	// gh bump changelog --offline --write
 	_, _, err = runCLI(t, dir, testEnv(), "changelog", "--offline", "--write")
 	if err != nil {
 		t.Fatalf("changelog --write: %v", err)
@@ -124,7 +121,6 @@ func TestVersionAndChangelogCommands(t *testing.T) {
 		t.Errorf("unexpected CHANGELOG.md:\n%s", cl)
 	}
 
-	// gh bump changelog --offline --format json returns consistent array.
 	out, _, err = runCLI(t, dir, testEnv(), "changelog", "--offline", "--format", "json")
 	if err != nil {
 		t.Fatalf("changelog json: %v", err)

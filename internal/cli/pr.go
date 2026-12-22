@@ -149,7 +149,6 @@ func runPR(cmd *cobra.Command, env Env, flags prFlags) error {
 		case release.ActionNone:
 			fmt.Fprintln(stderr, "Nothing to release.")
 		}
-		return nil
 	} else {
 		switch res.Action {
 		case release.ActionCreated:

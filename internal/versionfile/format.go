@@ -9,13 +9,12 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2/unstable"
 	"github.com/tailscale/hujson"
 	"go.yaml.in/yaml/v4"
 )
-
-// --- JSON / JSONC (via tailscale/hujson) ---
 
 func locateJSONKey(file string, content []byte, segs []string) ([]Span, error) {
 	bom := skipBOM(content)
@@ -45,8 +44,6 @@ func jsonPointer(segs []string) string {
 	}
 	return b.String()
 }
-
-// --- TOML (via pelletier/go-toml/v2/unstable) ---
 
 type tomlHit struct {
 	found     bool
@@ -136,7 +133,6 @@ func matchTOMLValue(src []byte, bom int, path []string, val *unstable.Node, targ
 		return
 	}
 
-	// Exact match at target.
 	switch val.Kind {
 	case unstable.String:
 		raw := src[val.Raw.Offset : val.Raw.Offset+val.Raw.Length]
@@ -195,8 +191,6 @@ func tomlStringSpan(file string, content []byte, key []string, hit tomlHit) (Spa
 		return hit.span, nil
 	}
 }
-
-// --- YAML (via go.yaml.in/yaml/v4) ---
 
 func locateYAMLKey(file string, content []byte, segs []string) ([]Span, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(content))
@@ -333,23 +327,13 @@ func lineColOffset(src []byte, wantLine, wantCol int) (int, bool) {
 		if src[i] < 0x80 {
 			i++
 		} else {
-			_, sz := decodeRune(src[i:])
+			_, sz := utf8.DecodeRune(src[i:])
 			i += sz
 		}
 		col++
 	}
 	return 0, false
 }
-
-func decodeRune(b []byte) (rune, int) {
-	s := string(b[:min(4, len(b))])
-	for _, r := range s {
-		return r, len(string(r))
-	}
-	return 0, 1
-}
-
-// --- Plain text, Regex Pattern, and Inline Annotations ---
 
 func locatePattern(file, pattern string, content []byte) ([]Span, error) {
 	re, err := regexp.Compile(pattern)
