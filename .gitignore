@@ -1,0 +1,5 @@
+/gh-bump
+.session/
+.DS_Store
+*.out
+coverage.*
