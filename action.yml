@@ -7,52 +7,48 @@ branding:
 
 inputs:
   command:
-    description: >-
-      Command to run: "release" tags and publishes ready releases, "pr" opens or updates the release pull request,
-      and "auto" runs release then pr.
+    description: 'Command to run: "auto" (release then pr), "release", or "pr".'
     default: auto
   args:
-    description: Extra CLI arguments passed to both "gh bump pr" and "gh bump release" (e.g. "--package core").
+    description: 'Extra CLI arguments passed to both "pr" and "release" (e.g. "--package core").'
     default: ""
   pr-args:
-    description: Extra CLI arguments passed only to "gh bump pr" (e.g. "--bump minor --prerelease rc").
+    description: 'Extra CLI arguments passed only to "pr" (e.g. "--bump minor --prerelease rc").'
     default: ""
   release-args:
-    description: Extra CLI arguments passed only to "gh bump release" (e.g. "--skip-hooks").
+    description: 'Extra CLI arguments passed only to "release" (e.g. "--dry-run").'
     default: ""
   version:
-    description: >-
-      Version of gh-bump to install (e.g. v1.2.3). Defaults to the action's own release version.
+    description: Version of gh-bump to install (e.g. v1.2.3). Defaults to the action version.
     default: ""
   token:
-    description: >-
-      GitHub token for API calls. Use a GitHub App token or PAT if CI workflows should trigger on release PRs.
+    description: GitHub token for API calls. Use a GitHub App token or PAT so CI runs on release PRs and tags.
     default: ${{ github.token }}
 
 outputs:
   ready:
-    description: '"true" when a release is ready (set by "release" with "--dry-run").'
+    description: Whether a release is ready ("true" or "false", set by "release --dry-run").
     value: ${{ steps.run.outputs.ready }}
   released:
-    description: '"true" when at least one release was created.'
+    description: Whether at least one release was created ("true" or "false").
     value: ${{ steps.run.outputs.released }}
   releases:
-    description: JSON array of releases made or ready.
+    description: JSON array of releases (created, or pending when using "--dry-run").
     value: ${{ steps.run.outputs.releases }}
   tag:
-    description: Tag of the first release made or ready.
+    description: Tag of the first release.
     value: ${{ steps.run.outputs.tag }}
   version:
-    description: Version of the first release made or ready.
+    description: Version of the first release.
     value: ${{ steps.run.outputs.version }}
   channel:
-    description: Distribution channel of the first release made or ready (e.g. latest, latest-1, rc).
+    description: Distribution channel of the first release (e.g. latest, latest-1, rc).
     value: ${{ steps.run.outputs.channel }}
   latest:
-    description: '"true" when the first release made or ready is the newest stable release of its package.'
+    description: Whether the first release is the newest stable release of its package ("true" or "false").
     value: ${{ steps.run.outputs.latest }}
   release-id:
-    description: GitHub Release ID of the first release made.
+    description: GitHub Release ID of the first release.
     value: ${{ steps.run.outputs.release_id }}
   pr-action:
     description: Release PR action (created, updated, unchanged, closed, none, pending, stale).
