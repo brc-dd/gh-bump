@@ -74,7 +74,7 @@ runs:
         if gh bump --version >/dev/null 2>&1; then
           exit 0
         fi
-        DEFAULT_VERSION="v0.2.0" # x-gh-bump-version
+        DEFAULT_VERSION="v0.3.0" # x-gh-bump-version
         if [ -z "$ACTION_REF" ]; then
           case "$GITHUB_ACTION_PATH" in
             */_actions/*/*/*) ACTION_REF="${GITHUB_ACTION_PATH#*/_actions/*/*/}" ;;

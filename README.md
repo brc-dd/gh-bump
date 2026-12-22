@@ -62,7 +62,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
-      - uses: brc-dd/gh-bump@v0.2.0
+      - uses: brc-dd/gh-bump@v0.3.0
         with:
           command: ${{ github.event_name == 'pull_request' && 'pr' || 'auto' }}
 ```
@@ -296,7 +296,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: check
-        uses: brc-dd/gh-bump@v0.2.0
+        uses: brc-dd/gh-bump@v0.3.0
         with:
           command: release
           release-args: --dry-run
@@ -324,7 +324,7 @@ jobs:
         with:
           runtime: node@24
           install: false
-      - uses: brc-dd/gh-bump@v0.2.0
+      - uses: brc-dd/gh-bump@v0.3.0
         with:
           command: release
 
@@ -347,7 +347,7 @@ jobs:
         with:
           runtime: node@24
           install: false
-      - uses: brc-dd/gh-bump@v0.2.0
+      - uses: brc-dd/gh-bump@v0.3.0
         with:
           command: pr
           pr-args: ${{ inputs.bump != '' && format('--bump {0}', inputs.bump) || '' }}
