@@ -25,8 +25,15 @@ func newReleaseCmd(env Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "release",
 		Short: "Tag and publish releases ready in the changelog",
+		Long: `Find any version recorded in CHANGELOG.md that does not yet have a git tag,
+create an annotated tag on GitHub, create a draft GitHub Release, run post_tag
+hooks in a clean checkout of the tagged commit, and publish the release.
+
+Safe to re-run after a hook failure: an existing unfinished draft release is
+resumed automatically.`,
 		Example: `  gh bump release
   gh bump release --dry-run
+  gh bump release --skip-hooks
   gh bump release --format json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

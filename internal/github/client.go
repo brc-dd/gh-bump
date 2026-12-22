@@ -442,6 +442,23 @@ func (c *Client) Ref(ctx context.Context, ref string) (string, bool, error) {
 	return "", false, fmt.Errorf("github: ref %s has nested tag depth > %d", ref, maxTagPeelDepth)
 }
 
+// CreateTag creates an annotated git tag object pointing to object and returns its SHA.
+func (c *Client) CreateTag(ctx context.Context, tag, message, object string) (string, error) {
+	var resp struct {
+		SHA string `json:"sha"`
+	}
+	err := c.send(ctx, "POST", c.repoPath("git", "tags"), map[string]string{
+		"tag":     tag,
+		"message": message,
+		"object":  object,
+		"type":    "commit",
+	}, &resp)
+	if err != nil {
+		return "", fmt.Errorf("github: create tag %s: %w", tag, err)
+	}
+	return resp.SHA, nil
+}
+
 // CreateRef creates refs/<ref> pointing to sha.
 func (c *Client) CreateRef(ctx context.Context, ref, sha string) error {
 	err := c.send(ctx, "POST", c.repoPath("git", "refs"), map[string]string{
@@ -621,49 +638,6 @@ func (c *Client) FindPull(ctx context.Context, head, base string) (*PullRequest,
 		}
 	}
 	return nil, nil
-}
-
-// MergedPull returns the pull request whose merge produced sha, or nil.
-func (c *Client) MergedPull(ctx context.Context, sha string) (*PullRequest, error) {
-	var pulls []restPull
-	err := c.rest.DoWithContext(ctx, "GET", c.repoPath("commits", url.PathEscape(sha), "pulls")+"?per_page=100", nil, &pulls)
-	if isHTTPStatus(err, 404) || isHTTPStatus(err, 422) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("github: find merged pull for %s: %w", sha, err)
-	}
-	for i := range pulls {
-		if pr := pulls[i].toPR(); pr.Merged && pr.MergeCommit == sha {
-			return pr, nil
-		}
-	}
-	return nil, nil
-}
-
-// ClosedPulls lists recent closed pull requests from head into base in this repo.
-func (c *Client) ClosedPulls(ctx context.Context, head, base string) ([]PullRequest, error) {
-	q := url.Values{
-		"state":     {"closed"},
-		"head":      {c.repo.Owner + ":" + head},
-		"base":      {base},
-		"sort":      {"updated"},
-		"direction": {"desc"},
-		"per_page":  {"20"},
-	}
-	var pulls []restPull
-	if err := c.rest.DoWithContext(ctx, "GET", c.repoPath("pulls")+"?"+q.Encode(), nil, &pulls); err != nil {
-		return nil, fmt.Errorf("github: list closed pulls %s -> %s: %w", head, base, err)
-	}
-	var out []PullRequest
-	for i := range pulls {
-		p := &pulls[i]
-		if p.Head.Ref == head && p.Base.Ref == base && p.Head.Repo != nil &&
-			strings.EqualFold(p.Head.Repo.FullName, c.repo.NameWithOwner()) {
-			out = append(out, *p.toPR())
-		}
-	}
-	return out, nil
 }
 
 // CreatePull opens a pull request.

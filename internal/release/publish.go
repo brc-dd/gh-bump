@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -21,17 +20,18 @@ import (
 // ReleaseAPI is the GitHub API subset needed to tag and publish releases.
 type ReleaseAPI interface {
 	Ref(ctx context.Context, ref string) (sha string, found bool, err error)
+	CreateTag(ctx context.Context, tag, message, object string) (string, error)
 	CreateRef(ctx context.Context, ref, sha string) error
 	Contains(ctx context.Context, branch, sha string) (bool, error)
-	FindPull(ctx context.Context, head, base string) (*github.PullRequest, error)
-	MergedPull(ctx context.Context, sha string) (*github.PullRequest, error)
-	ClosedPulls(ctx context.Context, head, base string) ([]github.PullRequest, error)
 	ReleaseByTag(ctx context.Context, tag string) (*github.Release, error)
 	CreateRelease(ctx context.Context, rel github.NewRelease) (*github.Release, error)
 	UpdateRelease(ctx context.Context, id int64, update github.ReleaseUpdate) (*github.Release, error)
 }
 
-const readyMarker = "<!-- gh-bump:ready -->"
+const (
+	readyMarker    = "<!-- gh-bump:ready -->"
+	maxReleaseBody = 120000
+)
 
 // Releaser tags and publishes releases whose changelog sections have no tag yet.
 type Releaser struct {
@@ -68,10 +68,6 @@ type PublishedRelease struct {
 	Draft       bool   `json:"draft"`
 	Notes       string `json:"notes"`
 }
-
-type staleReleaseError struct{ msg string }
-
-func (e *staleReleaseError) Error() string { return e.msg }
 
 // Run releases every package ready at opts.Target, returning those completed
 // even if a later package fails.
@@ -111,50 +107,69 @@ func (r *Releaser) Run(ctx context.Context, opts ReleaseOptions) ([]PublishedRel
 	}
 	defer s.cleanup(context.WithoutCancel(ctx))
 
-	var (
-		released []PublishedRelease
-		refused  []error
-	)
+	// Group ready packages by tag so fixed groups sharing a tag_prefix create
+	// one git tag and one GitHub Release while running every package's hooks.
+	type tagBatch struct {
+		tag     string
+		version string
+		parsed  version.Version
+		pkgs    []config.Package
+	}
+	var batches []*tagBatch
+	byTag := map[string]*tagBatch{}
 	for _, pkg := range packages {
-		rel, err := s.releasePackage(ctx, pkg)
-		if err != nil && pkg.Name != "" {
-			err = fmt.Errorf("%s: %w", pkg.Name, err)
+		ver, tagName, err := changelogVersion(ctx, s.Git, pkg, s.head, s.tags)
+		if err != nil {
+			if pkg.Name != "" {
+				return nil, fmt.Errorf("%s: %w", pkg.Name, err)
+			}
+			return nil, err
 		}
-		var stale *staleReleaseError
-		switch {
-		case errors.As(err, &stale):
-			refused = append(refused, err)
-		case err != nil:
+		if ver == "" {
+			continue
+		}
+		parsed, err := version.Parse(ver)
+		if err != nil {
+			continue
+		}
+		b, ok := byTag[tagName]
+		if !ok {
+			b = &tagBatch{tag: tagName, version: ver, parsed: parsed}
+			byTag[tagName] = b
+			batches = append(batches, b)
+		}
+		b.pkgs = append(b.pkgs, pkg)
+	}
+
+	var released []PublishedRelease
+	for _, b := range batches {
+		rel, err := s.releaseBatch(ctx, b.tag, b.version, b.parsed, b.pkgs)
+		if err != nil {
+			if len(b.pkgs) == 1 && b.pkgs[0].Name != "" {
+				err = fmt.Errorf("%s: %w", b.pkgs[0].Name, err)
+			}
 			return released, err
-		case rel != nil:
+		}
+		if rel != nil {
 			released = append(released, *rel)
 		}
 	}
-	return released, errors.Join(refused...)
+	return released, nil
 }
 
 type releaseRun struct {
 	*Releaser
-	opts       ReleaseOptions
-	head       string
-	tags       []string
-	scratch    string
-	checkouts  map[string]string
-	onBranch   map[string]bool
-	remoteTip  string
-	openPull   *github.PullRequest
-	lookedPull bool
+	opts      ReleaseOptions
+	head      string
+	tags      []string
+	scratch   string
+	checkouts map[string]string
+	onBranch  map[string]bool
+	remoteTip string
 }
 
-func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*PublishedRelease, error) {
-	ver, tagName, err := changelogVersion(ctx, s.Git, pkg, s.head, s.tags)
-	if err != nil || ver == "" {
-		return nil, err
-	}
-	parsed, err := version.Parse(ver)
-	if err != nil {
-		return nil, nil
-	}
+func (s *releaseRun) releaseBatch(ctx context.Context, tagName, ver string, parsed version.Version, pkgs []config.Package) (*PublishedRelease, error) {
+	primary := pkgs[0]
 
 	commit, tagged, err := s.API.Ref(ctx, "tags/"+tagName)
 	if err != nil {
@@ -163,7 +178,7 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 
 	var draft *github.Release
 	if tagged {
-		if pkg.Release.SkipGitHubRelease {
+		if primary.Release.SkipGitHubRelease {
 			return nil, nil
 		}
 		existing, err := s.API.ReleaseByTag(ctx, tagName)
@@ -184,7 +199,7 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	case draft != nil:
 		// Resuming an unfinished draft release on the existing tag commit.
 	case tagged:
-		content, found, err := s.Git.ReadFile(ctx, commit, pkg.ChangelogFile)
+		content, found, err := s.Git.ReadFile(ctx, commit, primary.ChangelogFile)
 		if err != nil || !found {
 			return nil, err
 		}
@@ -192,35 +207,13 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 			return nil, nil
 		}
 	default:
-		pending, err := locatePending(ctx, s.Git, s.API, s.Planner, s.Config, s.opts.Base, pkg, s.head, ver, tagName)
+		commit, err = locateReleaseCommit(ctx, s.Git, primary, s.head, ver)
 		if err != nil {
 			return nil, err
 		}
-		if pending.Stale {
-			return nil, s.handleStale(ctx, pkg, pending)
-		}
-		commit = pending.Commit
 		if err := s.verifyOnBranch(ctx, tagName, commit); err != nil {
 			return nil, err
 		}
-	}
-
-	content, _, err := s.Git.ReadFile(ctx, s.head, pkg.ChangelogFile)
-	if err != nil {
-		return nil, err
-	}
-	notes, _ := changelog.Notes(string(content), ver)
-	_, body := changelog.SplitHeading(notes)
-
-	rel := &PublishedRelease{
-		Package:    pkg.Name,
-		Path:       pkg.Path,
-		Tag:        tagName,
-		Version:    ver,
-		SHA:        commit,
-		Prerelease: parsed.IsPrerelease(),
-		Draft:      pkg.Release.Draft,
-		Notes:      body,
 	}
 
 	prefix := strings.TrimSuffix(tagName, ver)
@@ -232,8 +225,14 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	for i, t := range reachable {
 		earlier[i] = t.Name
 	}
+	var prevTag string
 	if prev, ok := version.LatestTag(earlier, prefix, !parsed.IsPrerelease(), &parsed); ok {
-		rel.PreviousTag = prev
+		prevTag = prev
+	}
+
+	pkgNotes, body, err := s.buildReleaseNotes(ctx, pkgs, tagName, ver, prevTag)
+	if err != nil {
+		return nil, err
 	}
 
 	var allReleased []version.Version
@@ -242,8 +241,31 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 			allReleased = append(allReleased, pt.Version)
 		}
 	}
-	rel.Latest = version.IsLatest(parsed, allReleased)
-	rel.Channel = version.Channel(parsed, allReleased)
+	latest := version.IsLatest(parsed, allReleased)
+	if primary.Release.Latest != nil {
+		latest = *primary.Release.Latest
+	}
+	channel := version.Channel(parsed, allReleased)
+	if override := s.Config.Channel(s.opts.Base, primary); override != "" {
+		channel = override
+	}
+
+	rel := &PublishedRelease{
+		Package:     primary.Name,
+		Path:        primary.Path,
+		Tag:         tagName,
+		Version:     ver,
+		PreviousTag: prevTag,
+		SHA:         commit,
+		Prerelease:  parsed.IsPrerelease(),
+		Latest:      latest,
+		Channel:     channel,
+		Draft:       primary.Release.Draft,
+		Notes:       body,
+	}
+	if len(pkgs) > 1 {
+		rel.Package, rel.Path = "", "."
+	}
 
 	if s.opts.DryRun {
 		return rel, nil
@@ -252,7 +274,11 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	s.logf("Releasing %s at %s", tagName, shortHash(commit))
 
 	if !tagged {
-		if err := s.API.CreateRef(ctx, "tags/"+tagName, commit); err != nil && !errors.Is(err, github.ErrAlreadyExists) {
+		tagObj, err := s.API.CreateTag(ctx, tagName, tagName, commit)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.API.CreateRef(ctx, "tags/"+tagName, tagObj); err != nil && !errors.Is(err, github.ErrAlreadyExists) {
 			return nil, err
 		}
 	}
@@ -260,10 +286,12 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 		s.logf("Warning: could not create local tag %s: %v", tagName, err)
 	}
 
-	if pkg.Release.SkipGitHubRelease {
+	if primary.Release.SkipGitHubRelease {
 		if !s.opts.SkipHooks {
-			if err := s.runPostTagHooks(ctx, pkg, rel); err != nil {
-				return nil, err
+			for i, pkg := range pkgs {
+				if err := s.runPostTagHooks(ctx, pkg, rel, pkgNotes[i]); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return rel, nil
@@ -277,7 +305,7 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 			Body:               body,
 			Draft:              true,
 			Prerelease:         rel.Prerelease,
-			DiscussionCategory: pkg.Release.DiscussionCategory,
+			DiscussionCategory: primary.Release.DiscussionCategory,
 		})
 		if err != nil {
 			return nil, err
@@ -286,24 +314,22 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	rel.URL = s.Repo.TagURL(tagName)
 
 	if !s.opts.SkipHooks {
-		if err := s.runPostTagHooks(ctx, pkg, rel); err != nil {
-			return nil, err
+		for i, pkg := range pkgs {
+			if err := s.runPostTagHooks(ctx, pkg, rel, pkgNotes[i]); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	update := github.ReleaseUpdate{}
-	if pkg.Release.Draft {
+	if primary.Release.Draft {
 		readyBody := strings.TrimSpace(draft.Body + "\n\n" + readyMarker)
 		update.Body = &readyBody
 	} else {
 		published := false
 		update.TagName = tagName
 		update.Draft = &published
-		latest := rel.Latest
-		if pkg.Release.Latest != nil {
-			latest = *pkg.Release.Latest && !rel.Prerelease
-		}
-		update.MakeLatest = strconv.FormatBool(latest)
+		update.MakeLatest = strconv.FormatBool(rel.Latest)
 	}
 	final, err := s.API.UpdateRelease(ctx, draft.ID, update)
 	if err != nil {
@@ -314,33 +340,95 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	return rel, nil
 }
 
-func (s *releaseRun) handleStale(ctx context.Context, pkg config.Package, p *pendingRelease) error {
-	if !s.lookedPull {
-		pull, err := s.API.FindPull(ctx, s.Config.PullRequestBranch(s.opts.Base), s.opts.Base)
+func (s *releaseRun) buildReleaseNotes(ctx context.Context, pkgs []config.Package, tagName, ver, prevTag string) (perPkg []string, body string, err error) {
+	perPkg = make([]string, len(pkgs))
+	var mainBodies []string
+	var fullParts []string
+
+	for i, pkg := range pkgs {
+		content, _, err := s.Git.ReadFile(ctx, s.head, pkg.ChangelogFile)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
-		s.openPull, s.lookedPull = pull, true
+		notes, _ := changelog.Notes(string(content), ver)
+		_, fullBody := changelog.SplitHeading(notes)
+		perPkg[i] = fullBody
+
+		mainOnly, _ := changelog.Find(string(content), ver)
+		_, mainBody := changelog.SplitHeading(mainOnly)
+
+		if len(pkgs) == 1 {
+			fullParts = append(fullParts, fullBody)
+			mainBodies = append(mainBodies, mainBody)
+			continue
+		}
+		if fullBody != "" {
+			label := pkg.Name
+			if label == "" {
+				label = pkg.Path
+			}
+			fullParts = append(fullParts, "## "+label+"\n\n"+fullBody)
+		}
+		if mainBody != "" {
+			label := pkg.Name
+			if label == "" {
+				label = pkg.Path
+			}
+			mainBodies = append(mainBodies, "## "+label+"\n\n"+mainBody)
+		}
 	}
-	if s.openPull != nil {
-		if st := parsePRState(s.openPull.Body); st != nil {
-			if _, ok := st.find(pkg.Path); ok {
-				s.logf("%s was merged behind newer changes; pull request #%d is already re-preparing it.", p.Tag, s.openPull.Number)
-				return nil
+
+	var compareLine string
+	if prevTag != "" {
+		compareLine = "**Full Changelog**: " + s.Repo.CompareURL(prevTag, tagName)
+	}
+
+	joinBody := func(parts []string, extra ...string) string {
+		var out []string
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
 			}
 		}
+		for _, e := range extra {
+			if e = strings.TrimSpace(e); e != "" {
+				out = append(out, e)
+			}
+		}
+		return strings.Join(out, "\n\n")
 	}
-	var details strings.Builder
-	for _, e := range p.Late {
-		fmt.Fprintf(&details, "\n  - %s %s", shortHash(e.SHA), e.Header)
+
+	body = joinBody(fullParts, compareLine)
+	if len(body) <= maxReleaseBody {
+		return perPkg, body, nil
 	}
-	if p.Reason != "" {
-		fmt.Fprintf(&details, "\n  - %s", p.Reason)
+
+	var seeFull string
+	if len(pkgs) == 1 {
+		clURL := s.Repo.URL() + "/blob/" + tagName + "/" + pkgs[0].ChangelogFile
+		seeFull = fmt.Sprintf("Release notes were shortened to fit GitHub's size limit. See [%s](%s) for the full changelog.", pkgs[0].ChangelogFile, clURL)
+	} else {
+		treeURL := s.Repo.URL() + "/tree/" + tagName
+		seeFull = fmt.Sprintf("Release notes were shortened to fit GitHub's size limit. See the package changelogs at [%s](%s).", tagName, treeURL)
 	}
-	return &staleReleaseError{
-		msg: fmt.Sprintf("%s was merged behind newer changes:%s\nRun `gh bump pr` to re-prepare it, or tag manually: git tag %s %s && git push origin %s",
-			p.Tag, details.String(), p.Tag, shortHash(p.Commit), p.Tag),
+
+	// First try keeping only the top release section (dropping nested pre-release notes).
+	short := joinBody(mainBodies, seeFull, compareLine)
+	if len(short) <= maxReleaseBody {
+		return perPkg, short, nil
 	}
+
+	// Still too large: truncate on a line boundary and keep the footer links.
+	footer := joinBody([]string{seeFull, compareLine})
+	budget := maxReleaseBody - len(footer) - 2
+	if budget <= 0 {
+		return perPkg, footer, nil
+	}
+	trimmed := short[:min(len(short), budget)]
+	if nl := strings.LastIndexByte(trimmed, '\n'); nl > 0 {
+		trimmed = trimmed[:nl]
+	}
+	return perPkg, joinBody([]string{trimmed, footer}), nil
 }
 
 func (s *releaseRun) verifyOnBranch(ctx context.Context, tagName, commit string) error {
@@ -401,7 +489,7 @@ func (s *releaseRun) cleanup(ctx context.Context) {
 	}
 }
 
-func (s *releaseRun) runPostTagHooks(ctx context.Context, pkg config.Package, rel *PublishedRelease) error {
+func (s *releaseRun) runPostTagHooks(ctx context.Context, pkg config.Package, rel *PublishedRelease, notes string) error {
 	if len(pkg.Hooks.PostTag) == 0 {
 		return nil
 	}
@@ -414,7 +502,7 @@ func (s *releaseRun) runPostTagHooks(ctx context.Context, pkg config.Package, re
 		return err
 	}
 	defer os.Remove(notesFile.Name())
-	if _, err := notesFile.WriteString(rel.Notes + "\n"); err != nil {
+	if _, err := notesFile.WriteString(notes + "\n"); err != nil {
 		notesFile.Close()
 		return err
 	}
@@ -426,8 +514,8 @@ func (s *releaseRun) runPostTagHooks(ctx context.Context, pkg config.Package, re
 		"GH_BUMP_VERSION=" + rel.Version,
 		"GH_BUMP_TAG=" + rel.Tag,
 		"GH_BUMP_PREVIOUS_TAG=" + rel.PreviousTag,
-		"GH_BUMP_PACKAGE=" + rel.Package,
-		"GH_BUMP_PACKAGE_PATH=" + rel.Path,
+		"GH_BUMP_PACKAGE=" + pkg.Name,
+		"GH_BUMP_PACKAGE_PATH=" + pkg.Path,
 		"GH_BUMP_SHA=" + rel.SHA,
 		"GH_BUMP_NOTES_FILE=" + notesFile.Name(),
 		"GH_BUMP_RELEASE_URL=" + rel.URL,
@@ -453,20 +541,6 @@ func (r *Releaser) logf(format string, args ...any) {
 	}
 }
 
-type pendingRelease struct {
-	Tag     string
-	Version string
-	Commit  string
-	Stale   bool
-	Late    []changelog.Entry
-	Reason  string
-}
-
-type pullLookupAPI interface {
-	MergedPull(ctx context.Context, sha string) (*github.PullRequest, error)
-	ClosedPulls(ctx context.Context, head, base string) ([]github.PullRequest, error)
-}
-
 func changelogVersion(ctx context.Context, repo *git.Repo, pkg config.Package, rev string, tags []string) (ver, tagName string, err error) {
 	content, found, err := repo.ReadFile(ctx, rev, pkg.ChangelogFile)
 	if err != nil || !found {
@@ -479,25 +553,22 @@ func changelogVersion(ctx context.Context, repo *git.Repo, pkg config.Package, r
 	return ver, TagPrefix(pkg, tags) + ver, nil
 }
 
-// locatePending finds the commit that introduced version into pkg's changelog.
-// If it came from a merged release PR whose base fell behind with new user-facing
-// commits, pending.Stale is set so gh bump release refuses and gh bump pr re-prepares.
-func locatePending(ctx context.Context, repo *git.Repo, api pullLookupAPI, planner *Planner, cfg *config.Config, baseBranch string, pkg config.Package, rev, ver, tagName string) (*pendingRelease, error) {
+// locateReleaseCommit finds the earliest commit in the contiguous top run of
+// pkg's changelog history that carries ver.
+func locateReleaseCommit(ctx context.Context, repo *git.Repo, pkg config.Package, rev, ver string) (string, error) {
 	head, err := repo.Resolve(ctx, rev)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	p := &pendingRelease{Tag: tagName, Version: ver, Commit: head}
-
 	history, err := repo.History(ctx, head, pkg.ChangelogFile, 50)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	var run []string
+	commit := head
 	for _, sha := range history {
 		content, found, err := repo.ReadFile(ctx, sha, pkg.ChangelogFile)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		if !found {
 			break
@@ -505,78 +576,7 @@ func locatePending(ctx context.Context, repo *git.Repo, api pullLookupAPI, plann
 		if newest, ok := changelog.Newest(string(content)); !ok || newest != ver {
 			break
 		}
-		run = append(run, sha)
+		commit = sha
 	}
-	if len(run) == 0 {
-		return p, nil
-	}
-
-	p.Commit = run[len(run)-1]
-	if api == nil || planner == nil {
-		return p, nil
-	}
-
-	var (
-		closed []github.PullRequest
-		listed bool
-		prBase string
-	)
-	for i, sha := range run {
-		if i >= 5 {
-			break
-		}
-		merged, err := api.MergedPull(ctx, sha)
-		if err != nil {
-			return nil, err
-		}
-		if merged == nil && baseBranch != "" {
-			if !listed {
-				closed, err = api.ClosedPulls(ctx, cfg.PullRequestBranch(baseBranch), baseBranch)
-				if err != nil {
-					return nil, err
-				}
-				listed = true
-			}
-			for k := range closed {
-				if closed[k].Merged && closed[k].MergeCommit == sha {
-					merged = &closed[k]
-					break
-				}
-			}
-		}
-		if merged == nil {
-			continue
-		}
-		st := parsePRState(merged.Body)
-		if entry, ok := st.find(pkg.Path); ok && entry.Tag == tagName {
-			p.Commit = sha
-			prBase = st.Base
-			break
-		}
-	}
-
-	if prBase == "" {
-		return p, nil
-	}
-
-	ok, err := repo.IsAncestor(ctx, prBase, p.Commit)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		p.Stale = true
-		p.Reason = "release PR base commit is no longer in branch history"
-		return p, nil
-	}
-
-	changes, err := planner.Changes(ctx, prBase, p.Commit, PlanOptionsFor(cfg, pkg))
-	if err != nil {
-		return nil, err
-	}
-	late := slices.DeleteFunc(changes, func(e changelog.Entry) bool { return e.SHA == p.Commit })
-	if len(late) > 0 {
-		p.Stale = true
-		p.Late = late
-	}
-	return p, nil
+	return commit, nil
 }

@@ -159,6 +159,59 @@ func TestBumpAndPrerelease(t *testing.T) {
 	if got := version.NextPrerelease(version.MustParse("2.0.0"), "alpha", existing).String(); got != "2.0.0-alpha.0" {
 		t.Errorf("NextPrerelease alpha = %s, want 2.0.0-alpha.0", got)
 	}
+	numericExisting := []version.Version{version.MustParse("0.27.0-0"), version.MustParse("0.27.0-2")}
+	if got := version.NextPrerelease(version.MustParse("0.27.0"), "", numericExisting).String(); got != "0.27.0-3" {
+		t.Errorf("NextPrerelease numeric = %s, want 0.27.0-3", got)
+	}
+	if got := version.NextPrerelease(version.MustParse("0.28.0"), "", nil).String(); got != "0.28.0-0" {
+		t.Errorf("NextPrerelease numeric first = %s, want 0.28.0-0", got)
+	}
+
+	bumpCases := []struct {
+		in      string
+		wantStr string
+		wantErr bool
+	}{
+		{"", "", false},
+		{"patch", "patch", false},
+		{"minor", "minor", false},
+		{"major", "major", false},
+		{"prepatch", "prepatch", false},
+		{"preminor", "preminor", false},
+		{"premajor", "premajor", false},
+		{"prerelease", "prerelease", false},
+		{"1.6.0", "1.6.0", false},
+		{"v0.27.0-0", "0.27.0-0", false},
+		{"2.0.0-rc.1", "2.0.0-rc.1", false},
+		{"1.0.0+build", "", true},
+		{"invalid", "", true},
+	}
+	for _, tc := range bumpCases {
+		got, err := version.ParseBump(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ParseBump(%q) err = %v, wantErr %v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got.String() != tc.wantStr {
+			t.Errorf("ParseBump(%q).String() = %q, want %q", tc.in, got.String(), tc.wantStr)
+		}
+	}
+}
+
+func FuzzParseVersion(f *testing.F) {
+	for _, seed := range []string{"0.1.0", "1.2.3-rc.0", "1.0.0-0", "1.0.0+build.1", "v1.2.3", ""} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		v, err := version.Parse(s)
+		if err != nil {
+			return
+		}
+		v2, err := version.Parse(v.String())
+		if err != nil || v.Compare(v2) != 0 {
+			t.Fatalf("round-trip failed for %q -> %q (%v)", s, v.String(), err)
+		}
+	})
 }
 
 func TestChannel(t *testing.T) {

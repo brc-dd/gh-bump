@@ -40,6 +40,12 @@ func newChangelogCmd(env Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "changelog",
 		Short: "Generate release notes or update CHANGELOG.md",
+		Long: `Generate Markdown release notes from Conventional Commits, enriched with pull
+request numbers and closed issues from GitHub (or locally with --offline).
+
+Use --write to splice the generated section into CHANGELOG.md while preserving
+earlier sections and manual edits to published pre-releases. Use --all to
+regenerate every release from the beginning of git history.`,
 		Example: `  gh bump changelog
   gh bump changelog --tag v2.0.0 --write
   gh bump changelog --all --write
@@ -57,7 +63,7 @@ func newChangelogCmd(env Env) *cobra.Command {
 	f.StringVar(&flags.to, "to", "", "Target `revision` for untagged release (default: HEAD)")
 	f.BoolVar(&flags.all, "all", false, "Describe every release from the start of history")
 	f.StringVar(&flags.prerelease, "prerelease", "", "Pre-release `identifier` (e.g. rc, beta); empty for stable")
-	f.StringVar(&flags.bump, "bump", "", "Override bump size: `patch, minor, or major`")
+	f.StringVar(&flags.bump, "bump", "", "Override bump: `patch|minor|major|prepatch|preminor|premajor|prerelease|<semver>`")
 	f.StringVar(&flags.tagPrefix, "tag-prefix", "", "Tag `prefix` before version (default: detected)")
 	f.StringArrayVar(&flags.paths, "path", nil, "Limit commits to `path` (repeatable)")
 	f.StringArrayVar(&flags.excludePaths, "exclude-path", nil, "Exclude commits touching only `path` (repeatable)")
@@ -85,7 +91,7 @@ func runChangelog(cmd *cobra.Command, env Env, flags changelogFlags) error {
 	if flags.format != "markdown" && flags.format != "json" {
 		return fmt.Errorf("unknown format %q: want markdown or json", flags.format)
 	}
-	bumpLvl, err := version.ParseLevel(flags.bump)
+	bump, err := version.ParseBump(flags.bump)
 	if err != nil {
 		return err
 	}
@@ -118,7 +124,7 @@ func runChangelog(cmd *cobra.Command, env Env, flags changelogFlags) error {
 		opts.All = flags.all
 		opts.Target = flags.to
 		opts.Now = env.Now()
-		opts.Bump = bumpLvl
+		opts.Bump = bump
 		opts.Prerelease = s.config.Prerelease(s.currentBranch(cmd))
 		if cmd.Flags().Changed("prerelease") {
 			opts.Prerelease = flags.prerelease
@@ -143,7 +149,7 @@ func runChangelog(cmd *cobra.Command, env Env, flags changelogFlags) error {
 			if targetFile == "" {
 				targetFile = filepath.Join(s.repo.Root(), filepath.FromSlash(pkg.ChangelogFile))
 			}
-			changed, err := spliceChangelogFile(targetFile, plan.Sections())
+			changed, err := spliceChangelogFile(targetFile, plan.Sections(), !flags.all)
 			if err != nil {
 				return err
 			}
@@ -249,7 +255,7 @@ func toRepoPathspecs(repo *git.Repo, paths []string) ([]string, error) {
 	return specs, nil
 }
 
-func spliceChangelogFile(filePath string, sections []changelog.Section) (bool, error) {
+func spliceChangelogFile(filePath string, sections []changelog.Section, preservePre bool) (bool, error) {
 	if resolved, err := filepath.EvalSymlinks(filePath); err == nil {
 		filePath = resolved
 	}
@@ -263,6 +269,9 @@ func spliceChangelogFile(filePath string, sections []changelog.Section) (bool, e
 	case errors.Is(err, fs.ErrNotExist):
 	default:
 		return false, err
+	}
+	if preservePre {
+		sections = changelog.FilterExistingPrereleases(string(existing), sections)
 	}
 	updated := changelog.Splice(string(existing), sections)
 	if err == nil && updated == string(existing) {

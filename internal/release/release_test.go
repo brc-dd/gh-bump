@@ -17,15 +17,18 @@ import (
 	"github.com/brc-dd/gh-bump/internal/git"
 	"github.com/brc-dd/gh-bump/internal/github"
 	"github.com/brc-dd/gh-bump/internal/release"
+	"github.com/brc-dd/gh-bump/internal/version"
 )
 
 // fakeAPI is a minimal, self-contained in-memory GitHub fake for lifecycle tests.
 type fakeAPI struct {
 	refs       map[string]string
+	tagObjs    map[string]string // tag object SHA -> commit SHA
 	trees      map[string][]github.TreeEntry
 	blobs      map[string][]byte
 	pulls      []*github.PullRequest
 	releases   []*github.Release
+	ops        []string
 	nextPR     int
 	nextRelID  int64
 	nextObjSeq int
@@ -34,6 +37,7 @@ type fakeAPI struct {
 func newFakeAPI() *fakeAPI {
 	return &fakeAPI{
 		refs:      map[string]string{},
+		tagObjs:   map[string]string{},
 		trees:     map[string][]github.TreeEntry{},
 		blobs:     map[string][]byte{},
 		nextPR:    1,
@@ -48,9 +52,21 @@ func (f *fakeAPI) nextOID(prefix string) string {
 
 func (f *fakeAPI) Ref(_ context.Context, ref string) (string, bool, error) {
 	sha, ok := f.refs[ref]
+	if ok {
+		if target, peeled := f.tagObjs[sha]; peeled {
+			return target, true, nil
+		}
+	}
 	return sha, ok, nil
 }
+func (f *fakeAPI) CreateTag(_ context.Context, _, _, object string) (string, error) {
+	f.ops = append(f.ops, "CreateTag")
+	tagSHA := f.nextOID("tag")
+	f.tagObjs[tagSHA] = object
+	return tagSHA, nil
+}
 func (f *fakeAPI) CreateRef(_ context.Context, ref, sha string) error {
+	f.ops = append(f.ops, "CreateRef:"+ref)
 	if _, exists := f.refs[ref]; exists {
 		return github.ErrAlreadyExists
 	}
@@ -58,6 +74,7 @@ func (f *fakeAPI) CreateRef(_ context.Context, ref, sha string) error {
 	return nil
 }
 func (f *fakeAPI) UpdateRef(_ context.Context, ref, sha string, _ bool) error {
+	f.ops = append(f.ops, "UpdateRef:"+ref)
 	f.refs[ref] = sha
 	return nil
 }
@@ -90,25 +107,8 @@ func (f *fakeAPI) FindPull(_ context.Context, head, base string) (*github.PullRe
 	}
 	return nil, nil
 }
-func (f *fakeAPI) MergedPull(_ context.Context, sha string) (*github.PullRequest, error) {
-	for _, p := range f.pulls {
-		if p.Merged && p.MergeCommit == sha {
-			cp := *p
-			return &cp, nil
-		}
-	}
-	return nil, nil
-}
-func (f *fakeAPI) ClosedPulls(_ context.Context, head, base string) ([]github.PullRequest, error) {
-	var out []github.PullRequest
-	for _, p := range f.pulls {
-		if p.State == "closed" && p.HeadRef == head && p.BaseRef == base {
-			out = append(out, *p)
-		}
-	}
-	return out, nil
-}
 func (f *fakeAPI) CreatePull(_ context.Context, pull github.NewPull) (*github.PullRequest, error) {
+	f.ops = append(f.ops, "CreatePull")
 	pr := &github.PullRequest{
 		Number:  f.nextPR,
 		URL:     "https://github.com/acme/app/pull/1",
@@ -126,6 +126,7 @@ func (f *fakeAPI) CreatePull(_ context.Context, pull github.NewPull) (*github.Pu
 	return &cp, nil
 }
 func (f *fakeAPI) UpdatePull(_ context.Context, number int, update github.PullUpdate) (*github.PullRequest, error) {
+	f.ops = append(f.ops, "UpdatePull")
 	for _, p := range f.pulls {
 		if p.Number != number {
 			continue
@@ -289,56 +290,179 @@ func TestPRAndReleaseFullLifecycle(t *testing.T) {
 	if !strings.Contains(relLog.String(), "published v0.1.0 on latest") {
 		t.Errorf("post_tag hook output missing:\n%s", relLog.String())
 	}
-	if api.refs["tags/v0.1.0"] != mergeSHA {
-		t.Errorf("remote tag = %q, want %q", api.refs["tags/v0.1.0"], mergeSHA)
+	if gotTag, ok, _ := api.Ref(ctx, "tags/v0.1.0"); !ok || gotTag != mergeSHA {
+		t.Errorf("remote tag = %q (%v), want %q", gotTag, ok, mergeSHA)
+	}
+	if _, isAnnotated := api.tagObjs[api.refs["tags/v0.1.0"]]; !isAnnotated {
+		t.Errorf("expected annotated tag object for v0.1.0, got ref %q", api.refs["tags/v0.1.0"])
 	}
 	if len(api.releases) != 1 || api.releases[0].Draft {
 		t.Errorf("expected published GitHub release, got %+v", api.releases)
 	}
+	if !strings.Contains(prRes.Body, "blob/gh-bump/release/main/CHANGELOG.md") {
+		t.Errorf("expected minimal PR body linking to CHANGELOG.md:\n%s", prRes.Body)
+	}
 }
 
-func TestStaleMergeRefused(t *testing.T) {
+func TestPRUpdateOrderAndForcedBumpPersistence(t *testing.T) {
 	ctx := context.Background()
 	repo, dir := setupRepo(t)
 	writeFile(t, filepath.Join(dir, "app.txt"), "v1\n")
 	runGit(t, dir, "add", ".")
-	runGit(t, dir, "commit", "-m", "feat: first feature")
-	baseSHA, _ := repo.Resolve(ctx, "HEAD")
+	runGit(t, dir, "commit", "-m", "feat: init")
+	runGit(t, dir, "tag", "v1.0.0")
+
+	writeFile(t, filepath.Join(dir, "app.txt"), "v2\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "chore: internal cleanup")
+	head, _ := repo.Resolve(ctx, "HEAD")
 
 	api := newFakeAPI()
-	api.refs["heads/main"] = baseSHA
+	api.refs["heads/main"] = head
 	cfg := &config.Config{}
 	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "app"}}
-
 	prRunner := &release.PRRunner{Git: repo, API: api, Planner: planner, Config: cfg}
-	prRes, err := prRunner.Run(ctx, release.PROptions{Base: "main"})
+
+	// Force minor bump (1.1.0) on chore-only commits.
+	res, err := prRunner.Run(ctx, release.PROptions{
+		Base: "main",
+		Bump: version.Bump{Level: version.Minor},
+		Now:  time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil || res.Action != release.ActionCreated || res.Releases[0].Tag() != "v1.1.0" {
+		t.Fatalf("forced create = %+v, %v", res, err)
+	}
+
+	// Subsequent push with a fix without --bump must preserve 1.1.0 and edit PR before pushing.
+	writeFile(t, filepath.Join(dir, "app.txt"), "v3\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "fix: small bug")
+	head2, _ := repo.Resolve(ctx, "HEAD")
+	api.refs["heads/main"] = head2
+	api.ops = nil
+
+	res, err = prRunner.Run(ctx, release.PROptions{
+		Base: "main",
+		Now:  time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil || res.Action != release.ActionUpdated || res.Releases[0].Tag() != "v1.1.0" {
+		t.Fatalf("preserved bump = %+v, %v; want v1.1.0", res, err)
+	}
+	updateIdx, pushIdx := -1, -1
+	for i, op := range api.ops {
+		if op == "UpdatePull" && updateIdx < 0 {
+			updateIdx = i
+		}
+		if strings.HasPrefix(op, "UpdateRef:") && pushIdx < 0 {
+			pushIdx = i
+		}
+	}
+	if updateIdx < 0 || pushIdx < 0 || updateIdx > pushIdx {
+		t.Errorf("expected UpdatePull before UpdateRef, ops = %v", api.ops)
+	}
+}
+
+func TestDependsOnAndSharedTagFixedGroupAndGlobs(t *testing.T) {
+	ctx := context.Background()
+	repo, dir := setupRepo(t)
+	writeFile(t, filepath.Join(dir, "packages/core/package.json"), `{"name":"core","version":"0.1.0"}`+"\n")
+	writeFile(t, filepath.Join(dir, "packages/algolia/package.json"), `{"name":"algolia","version":"0.1.0"}`+"\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "feat: init")
+	runGit(t, dir, "tag", "core@0.1.0")
+	runGit(t, dir, "tag", "algolia@0.1.0")
+
+	writeFile(t, filepath.Join(dir, "packages/core/index.js"), "export const x = 1\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "fix: fix core")
+
+	cfg, err := config.Parse([]byte(`
+packages:
+  packages/core: {}
+  packages/algolia:
+    depends_on: [core]
+`), "bump.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
+	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "vp"}}
+	plans, err := planner.PlanWorkspace(ctx, cfg, cfg.ResolvePackages(), release.WorkspaceOptions{
+		Now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("PlanWorkspace: %v", err)
+	}
+	if len(plans) != 2 {
+		t.Fatalf("expected core and algolia planned, got %d", len(plans))
+	}
+	if plans[0].Package.Name != "algolia" || plans[0].Version() != "0.1.1" ||
+		!strings.Contains(plans[0].Plan.Latest().Markdown, "Updated dependency **core** to 0.1.1") {
+		t.Errorf("algolia plan = %+v\n%s", plans[0].Version(), plans[0].Plan.Latest().Markdown)
+	}
 
-	// Another feature lands on main before the release PR is merged.
-	writeFile(t, filepath.Join(dir, "extra.txt"), "extra\n")
-	runGit(t, dir, "add", ".")
-	runGit(t, dir, "commit", "-m", "feat: late unannounced feature")
+	// Test globs in files + shared-tag fixed group release.
+	cfgGlob, err := config.Parse([]byte(`
+files:
+  - "packages/*/package.json"
+`), "bump.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, total, err := release.WriteVersionFiles(dir, cfgGlob.ResolvePackages()[0], "0.2.0")
+	if err != nil || total != 2 || len(written) != 2 {
+		t.Fatalf("WriteVersionFiles glob = written:%v total:%d err:%v", written, total, err)
+	}
 
-	// Merge the stale release PR on top.
-	for _, tree := range api.trees {
+	// Shared-tag fixed group: single annotated tag + single combined GitHub Release.
+	repo2, dir2 := setupRepo(t)
+	writeFile(t, filepath.Join(dir2, "packages/a/package.json"), `{"name":"a","version":"1.0.0"}`+"\n")
+	writeFile(t, filepath.Join(dir2, "packages/b/package.json"), `{"name":"b","version":"1.0.0"}`+"\n")
+	runGit(t, dir2, "add", ".")
+	runGit(t, dir2, "commit", "-m", "feat: init")
+	runGit(t, dir2, "tag", "v1.0.0")
+	writeFile(t, filepath.Join(dir2, "packages/a/index.js"), "export const a = 2\n")
+	runGit(t, dir2, "add", ".")
+	runGit(t, dir2, "commit", "-m", "feat: update a")
+
+	cfgShared, err := config.Parse([]byte(`
+packages:
+  packages/a: {}
+  packages/b: {}
+groups:
+  - name: all
+    mode: fixed
+    tag_prefix: v
+    packages: ["packages/*"]
+`), "bump.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head2, _ := repo2.Resolve(ctx, "HEAD")
+	api2 := newFakeAPI()
+	api2.refs["heads/main"] = head2
+	planner2 := &release.Planner{Git: repo2, Repo: github.Repo{Owner: "acme", Name: "mdit"}}
+	pr2 := &release.PRRunner{Git: repo2, API: api2, Planner: planner2, Config: cfgShared}
+	res2, err := pr2.Run(ctx, release.PROptions{Base: "main", Now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)})
+	if err != nil || res2.Title != "chore: release v1.1.0" {
+		t.Fatalf("shared-tag PR = %+v, %v", res2, err)
+	}
+	for _, tree := range api2.trees {
 		for _, e := range tree {
-			writeFile(t, filepath.Join(dir, filepath.FromSlash(e.Path)), string(api.blobs[e.SHA]))
+			writeFile(t, filepath.Join(dir2, filepath.FromSlash(e.Path)), string(api2.blobs[e.SHA]))
 		}
 	}
-	runGit(t, dir, "add", ".")
-	runGit(t, dir, "commit", "-m", prRes.Title)
-	mergeSHA, _ := repo.Resolve(ctx, "HEAD")
-	api.refs["heads/main"] = mergeSHA
-	api.pulls[0].State = "closed"
-	api.pulls[0].Merged = true
-	api.pulls[0].MergeCommit = mergeSHA
+	runGit(t, dir2, "add", ".")
+	runGit(t, dir2, "commit", "-m", res2.Title)
+	merge2, _ := repo2.Resolve(ctx, "HEAD")
+	api2.refs["heads/main"] = merge2
 
-	releaser := &release.Releaser{Git: repo, API: api, Planner: planner, Config: cfg, Repo: github.Repo{Owner: "acme", Name: "app"}}
-	_, err = releaser.Run(ctx, release.ReleaseOptions{Base: "main"})
-	if err == nil || !strings.Contains(err.Error(), "merged behind newer changes") {
-		t.Fatalf("expected stale merge error, got %v", err)
+	rel2 := &release.Releaser{Git: repo2, API: api2, Planner: planner2, Config: cfgShared, Repo: github.Repo{Owner: "acme", Name: "mdit"}}
+	pubs, err := rel2.Run(ctx, release.ReleaseOptions{Base: "main"})
+	if err != nil || len(pubs) != 1 || pubs[0].Tag != "v1.1.0" {
+		t.Fatalf("shared-tag release = %+v, %v", pubs, err)
+	}
+	if len(api2.releases) != 1 || !strings.Contains(api2.releases[0].Body, "**Full Changelog**: https://github.com/acme/mdit/compare/v1.0.0...v1.1.0") {
+		t.Errorf("unexpected shared-tag GitHub release: %+v", api2.releases)
 	}
 }
 

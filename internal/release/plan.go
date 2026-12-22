@@ -46,7 +46,7 @@ type PlanOptions struct {
 	Rules        version.Rules
 	Initial      version.Version
 	Prerelease   string
-	Bump         version.Level
+	Bump         version.Bump
 	IfDue        bool
 	Changelog    changelog.Options
 	Now          time.Time
@@ -97,7 +97,7 @@ type WorkspaceOptions struct {
 	Target     string
 	Branch     string
 	Prerelease *string
-	Bump       version.Level
+	Bump       version.Bump
 	Named      bool
 	Now        time.Time
 }
@@ -198,8 +198,18 @@ func (p *Planner) PlanWorkspace(ctx context.Context, cfg *config.Config, package
 		byPath[pkg.Path] = PackagePlan{Package: pkg, Plan: res}
 	}
 
-	if err := p.applyGroups(ctx, cfg, pkgByPath, byPath, opts); err != nil {
-		return nil, err
+	for range len(packages) + 1 {
+		gChanged, err := p.applyGroups(ctx, cfg, pkgByPath, byPath, opts)
+		if err != nil {
+			return nil, err
+		}
+		dChanged, err := p.applyDependencies(ctx, cfg, packages, pkgByPath, byPath, opts)
+		if err != nil {
+			return nil, err
+		}
+		if !gChanged && !dChanged {
+			break
+		}
 	}
 
 	var out []PackagePlan
@@ -209,6 +219,71 @@ func (p *Planner) PlanWorkspace(ctx context.Context, cfg *config.Config, package
 		}
 	}
 	return out, nil
+}
+
+func (p *Planner) applyDependencies(ctx context.Context, cfg *config.Config, packages []config.Package, pkgByPath map[string]config.Package, byPath map[string]PackagePlan, opts WorkspaceOptions) (bool, error) {
+	hasDeps := false
+	for _, pkg := range packages {
+		if len(pkg.DependsOn) > 0 {
+			hasDeps = true
+			break
+		}
+	}
+	if !hasDeps {
+		return false, nil
+	}
+
+	anyAdded := false
+	for range len(packages) {
+		progressed := false
+		for _, pkg := range packages {
+			if len(pkg.DependsOn) == 0 {
+				continue
+			}
+			var notes []string
+			for _, depPath := range pkg.DependsOn {
+				depPlan, ok := byPath[depPath]
+				if !ok {
+					continue
+				}
+				depName := depPlan.Package.Name
+				if depName == "" {
+					depName = depPath
+				}
+				notes = append(notes, fmt.Sprintf("Updated dependency **%s** to %s", depName, depPlan.Version()))
+			}
+			if len(notes) == 0 {
+				continue
+			}
+			pp, ok := byPath[pkg.Path]
+			if !ok {
+				po := p.workspacePlanOpts(cfg, pkg, opts)
+				po.Bump = version.Bump{Level: version.Patch}
+				po.IfDue = false
+				res, err := p.Plan(ctx, po)
+				if err != nil {
+					if pkg.Name != "" {
+						return anyAdded, fmt.Errorf("%s: %w", pkg.Name, err)
+					}
+					return anyAdded, err
+				}
+				pp = PackagePlan{Package: pkg, Plan: res}
+				anyAdded = true
+				progressed = true
+			}
+			latest := pp.Plan.Latest()
+			if !slices.Equal(latest.Dependencies, notes) {
+				latest.Dependencies = notes
+				latest.Markdown = changelog.Render(latest.Release, cfg.ChangelogOptions())
+				byPath[pkg.Path] = pp
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return anyAdded, nil
 }
 
 func (p *Planner) workspacePlanOpts(cfg *config.Config, pkg config.Package, opts WorkspaceOptions) PlanOptions {
@@ -224,20 +299,21 @@ func (p *Planner) workspacePlanOpts(cfg *config.Config, pkg config.Package, opts
 	return po
 }
 
-func (p *Planner) applyGroups(ctx context.Context, cfg *config.Config, pkgByPath map[string]config.Package, byPath map[string]PackagePlan, opts WorkspaceOptions) error {
+func (p *Planner) applyGroups(ctx context.Context, cfg *config.Config, pkgByPath map[string]config.Package, byPath map[string]PackagePlan, opts WorkspaceOptions) (bool, error) {
 	groups := cfg.ResolveGroups()
 	if len(groups) == 0 {
-		return nil
+		return false, nil
 	}
 	allTags, err := p.Git.Tags(ctx, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tagNames := make([]string, len(allTags))
 	for i, t := range allTags {
 		tagNames[i] = t.Name
 	}
 
+	changed := false
 	for _, g := range groups {
 		var (
 			maxVer version.Version
@@ -274,16 +350,22 @@ func (p *Planner) applyGroups(ctx context.Context, cfg *config.Config, pkgByPath
 			}
 			po := p.workspacePlanOpts(cfg, pkg, opts)
 			po.Tag = TagPrefix(pkg, tagNames) + maxVer.String()
-			po.Bump = version.None
+			po.Bump = version.Bump{}
 			po.Prerelease = ""
 			synced, err := p.Plan(ctx, po)
 			if err != nil {
-				return fmt.Errorf("group %s (%s): %w", g.Name, pkg.Name, err)
+				return changed, fmt.Errorf("group %s (%s): %w", g.Name, pkg.Name, err)
+			}
+			if due && len(existing.Plan.Latest().Dependencies) > 0 {
+				latest := synced.Latest()
+				latest.Dependencies = existing.Plan.Latest().Dependencies
+				latest.Markdown = changelog.Render(latest.Release, cfg.ChangelogOptions())
 			}
 			byPath[memberPath] = PackagePlan{Package: pkg, Plan: synced}
+			changed = true
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 // Plan computes the release plan for a single package.
@@ -456,24 +538,35 @@ func (p *Planner) Plan(ctx context.Context, opts PlanOptions) (*Plan, error) {
 				return userFacing(e, opts.Changelog)
 			})
 		}
-		forced := opts.Bump != version.None && (due || !opts.IfDue)
+		forced := opts.Bump.IsSet() && (due || !opts.IfDue)
 		if forced {
-			level, due = opts.Bump, true
+			if opts.Bump.Level != version.None {
+				level = opts.Bump.Level
+			}
+			due = true
 		}
 
 		switch {
 		case due:
 			var nextVer version.Version
-			if releaseAs != nil && !forced {
+			switch {
+			case forced && opts.Bump.Exact != nil:
+				nextVer = *opts.Bump.Exact
+				if latest, ok := version.LatestTag(names, prefix, false, nil); ok {
+					if lt, _ := version.ParseTag(latest); lt.Version.Compare(nextVer) >= 0 {
+						return nil, fmt.Errorf("version %s is not newer than existing tag %s", nextVer, latest)
+					}
+				}
+			case releaseAs != nil && !forced:
 				nextVer = *releaseAs
-			} else {
+			default:
 				nextVer = inferVersion(names, prefix, level, forced, opts)
 			}
 			final.tag = version.Tag{Prefix: prefix, Version: nextVer}
 			if slices.ContainsFunc(everyTag, func(t git.Tag) bool { return t.Name == final.tag.String() }) {
 				return nil, fmt.Errorf("inferred release %s already exists on another branch; specify --bump or --tag", final.tag)
 			}
-			if opts.Prerelease != "" && !opts.All && opts.From == "" {
+			if nextVer.IsPrerelease() && !opts.All && opts.From == "" {
 				spans = []*releaseSpan{final}
 			}
 		case len(spans) > 1 && (opts.All || opts.From != ""):
@@ -531,12 +624,33 @@ func (p *Planner) Changes(ctx context.Context, from, to string, opts PlanOptions
 }
 
 func inferVersion(tags []string, prefix string, level version.Level, forced bool, opts PlanOptions) version.Version {
+	var existing []version.Version
+	for _, t := range version.TagsInRange(tags, prefix, nil, nil) {
+		pt, _ := version.ParseTag(t)
+		existing = append(existing, pt.Version)
+	}
+
+	if forced && opts.Bump.Prerelease && opts.Bump.Level == version.None {
+		if latest, ok := version.LatestTag(tags, prefix, false, nil); ok {
+			if lt, _ := version.ParseTag(latest); lt.Version.IsPrerelease() {
+				id := opts.Prerelease
+				if id == "" {
+					id = lt.Version.PrereleaseID()
+				}
+				return version.NextPrerelease(lt.Version.Core(), id, existing)
+			}
+		}
+		if level == version.None {
+			level = version.Patch
+		}
+	}
+
 	ver := opts.Initial
 	if ver == (version.Version{}) {
 		ver = version.Initial
 	}
 	rules := opts.Rules
-	if forced {
+	if forced && opts.Bump.Level != version.None {
 		rules = version.Rules{PreMajorBreaking: version.Major, PreMajorFeature: version.Minor}
 	}
 	if stable, ok := version.LatestTag(tags, prefix, true, nil); ok {
@@ -550,13 +664,8 @@ func inferVersion(tags []string, prefix string, level version.Level, forced bool
 			ver = lt.Version.Core()
 		}
 	}
-	if opts.Prerelease == "" {
+	if opts.Prerelease == "" && !(forced && opts.Bump.Prerelease) {
 		return ver
-	}
-	var existing []version.Version
-	for _, t := range version.TagsInRange(tags, prefix, nil, nil) {
-		pt, _ := version.ParseTag(t)
-		existing = append(existing, pt.Version)
 	}
 	return version.NextPrerelease(ver, opts.Prerelease, existing)
 }

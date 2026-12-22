@@ -32,8 +32,6 @@ type PRAPI interface {
 	CreateTree(ctx context.Context, baseTree string, entries []github.TreeEntry) (string, error)
 	CreateCommit(ctx context.Context, message, tree string, parents []string) (string, error)
 	FindPull(ctx context.Context, head, base string) (*github.PullRequest, error)
-	MergedPull(ctx context.Context, sha string) (*github.PullRequest, error)
-	ClosedPulls(ctx context.Context, head, base string) ([]github.PullRequest, error)
 	CreatePull(ctx context.Context, pull github.NewPull) (*github.PullRequest, error)
 	UpdatePull(ctx context.Context, number int, update github.PullUpdate) (*github.PullRequest, error)
 	AddLabels(ctx context.Context, number int, labels []string) error
@@ -51,10 +49,14 @@ const (
 	ActionStale     = "stale"
 )
 
-var bumpLabels = map[string]version.Level{
-	"bump:major": version.Major,
-	"bump:minor": version.Minor,
-	"bump:patch": version.Patch,
+var bumpLabels = map[string]version.Bump{
+	"bump:major":      {Level: version.Major},
+	"bump:minor":      {Level: version.Minor},
+	"bump:patch":      {Level: version.Patch},
+	"bump:premajor":   {Level: version.Major, Prerelease: true},
+	"bump:preminor":   {Level: version.Minor, Prerelease: true},
+	"bump:prepatch":   {Level: version.Patch, Prerelease: true},
+	"bump:prerelease": {Prerelease: true},
 }
 
 // PRRunner opens, updates, and closes the release pull request for a branch.
@@ -72,7 +74,7 @@ type PROptions struct {
 	Target     string
 	Packages   []string
 	Prerelease *string
-	Bump       version.Level
+	Bump       version.Bump
 	DryRun     bool
 	Now        time.Time
 }
@@ -88,27 +90,17 @@ type PRResult struct {
 }
 
 type prState struct {
-	Base     string           `json:"base"`
-	Commit   string           `json:"commit,omitempty"`
-	Tree     string           `json:"tree,omitempty"`
-	Packages []prPackageState `json:"packages"`
+	Base       string           `json:"base"`
+	Commit     string           `json:"commit,omitempty"`
+	Tree       string           `json:"tree,omitempty"`
+	Bump       string           `json:"bump,omitempty"`
+	Prerelease *string          `json:"prerelease,omitempty"`
+	Packages   []prPackageState `json:"packages"`
 }
 
 type prPackageState struct {
 	Path string `json:"path"`
 	Tag  string `json:"tag"`
-}
-
-func (s *prState) find(pkgPath string) (prPackageState, bool) {
-	if s == nil {
-		return prPackageState{}, false
-	}
-	for _, p := range s.Packages {
-		if p.Path == pkgPath {
-			return p, true
-		}
-	}
-	return prPackageState{}, false
 }
 
 // Run updates the release pull request for opts.Base.
@@ -139,18 +131,57 @@ func (r *PRRunner) Run(ctx context.Context, opts PROptions) (*PRResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.Bump == version.None && existing != nil {
-		for _, l := range existing.Labels {
-			key := strings.ToLower(strings.ReplaceAll(l, " ", ""))
-			opts.Bump = max(opts.Bump, bumpLabels[key])
+
+	var oldState *prState
+	if existing != nil {
+		oldState = parsePRState(existing.Body)
+	}
+
+	// Resolve effective bump/prerelease overrides:
+	// CLI flags > bump:* PR labels > persisted CLI override in PR state.
+	var (
+		storedBump string
+		storedPre  *string
+	)
+	if opts.Bump.IsSet() {
+		storedBump = opts.Bump.String()
+	} else {
+		var (
+			labelBump version.Bump
+			hasLabel  bool
+		)
+		if existing != nil {
+			for _, l := range existing.Labels {
+				key := strings.ToLower(strings.ReplaceAll(l, " ", ""))
+				if b, ok := bumpLabels[key]; ok {
+					if !hasLabel || b.Level > labelBump.Level || (b.Level == labelBump.Level && !b.Prerelease && labelBump.Prerelease) {
+						labelBump, hasLabel = b, true
+					}
+				}
+			}
 		}
+		switch {
+		case hasLabel:
+			opts.Bump = labelBump
+		case oldState != nil && oldState.Bump != "":
+			if parsed, pErr := version.ParseBump(oldState.Bump); pErr == nil {
+				opts.Bump = parsed
+				storedBump = oldState.Bump
+			}
+		}
+	}
+	if opts.Prerelease != nil {
+		storedPre = opts.Prerelease
+	} else if oldState != nil && oldState.Prerelease != nil {
+		opts.Prerelease = oldState.Prerelease
+		storedPre = oldState.Prerelease
 	}
 
 	packages, err := SelectPackages(r.Config.ResolvePackages(), opts.Packages)
 	if err != nil {
 		return nil, err
 	}
-	readyPkgs, waiting, superseded, err := r.filterPending(ctx, packages, base, opts.Base)
+	readyPkgs, waiting, err := r.filterPending(ctx, packages, base)
 	if err != nil {
 		return nil, err
 	}
@@ -167,9 +198,6 @@ func (r *PRRunner) Run(ctx context.Context, opts PROptions) (*PRResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.preserveSupersededFloor(ctx, releases, superseded, wsOpts); err != nil {
-		return nil, err
-	}
 
 	result := &PRResult{Pull: existing, Releases: releases, Waiting: waiting}
 	if len(releases) == 0 {
@@ -177,12 +205,16 @@ func (r *PRRunner) Run(ctx context.Context, opts PROptions) (*PRResult, error) {
 	}
 
 	result.Title = r.prTitle(releases)
-	entries, err := r.prepareTree(ctx, base, releases, superseded, opts.DryRun)
+	entries, err := r.prepareTree(ctx, base, releases, opts.DryRun)
 	if err != nil {
 		return nil, err
 	}
 
-	nextState := prState{Base: base}
+	nextState := prState{
+		Base:       base,
+		Bump:       storedBump,
+		Prerelease: storedPre,
+	}
 	for _, rel := range releases {
 		nextState.Packages = append(nextState.Packages, prPackageState{Path: rel.Package.Path, Tag: rel.Tag()})
 	}
@@ -206,29 +238,23 @@ func (r *PRRunner) Run(ctx context.Context, opts PROptions) (*PRResult, error) {
 		return nil, err
 	}
 
-	var oldState *prState
-	if existing != nil {
-		oldState = parsePRState(existing.Body)
-	}
-
-	pushed := false
+	needPush := true
 	if existing != nil && oldState != nil && oldState.Base == base && oldState.Tree == nextState.Tree && oldState.Commit == existing.HeadSHA {
 		nextState.Commit = oldState.Commit
+		needPush = false
 	} else {
 		nextState.Commit, err = r.API.CreateCommit(ctx, result.Title, nextState.Tree, []string{base})
 		if err != nil {
 			return nil, err
 		}
-		if err := r.pushBranch(ctx, head, nextState.Commit); err != nil {
-			return nil, err
-		}
-		pushed = true
 	}
 
 	result.Body = r.renderBody(releases, head, nextState)
 
-	switch {
-	case existing == nil:
+	if existing == nil {
+		if err := r.pushBranch(ctx, head, nextState.Commit); err != nil {
+			return nil, err
+		}
 		result.Pull, err = r.API.CreatePull(ctx, github.NewPull{
 			Title: result.Title,
 			Body:  result.Body,
@@ -240,19 +266,28 @@ func (r *PRRunner) Run(ctx context.Context, opts PROptions) (*PRResult, error) {
 			return nil, err
 		}
 		result.Action = ActionCreated
-	case existing.Title != result.Title || !sameBody(existing.Body, result.Body):
-		result.Pull, err = r.API.UpdatePull(ctx, existing.Number, github.PullUpdate{
-			Title: &result.Title,
-			Body:  &result.Body,
-		})
-		if err != nil {
-			return nil, err
+	} else {
+		// Edit the PR before updating the branch so synchronize is the final event.
+		bodyOrTitleChanged := existing.Title != result.Title || !sameBody(existing.Body, result.Body)
+		if bodyOrTitleChanged {
+			result.Pull, err = r.API.UpdatePull(ctx, existing.Number, github.PullUpdate{
+				Title: &result.Title,
+				Body:  &result.Body,
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
-		result.Action = ActionUpdated
-	case pushed:
-		result.Action = ActionUpdated
-	default:
-		result.Action = ActionUnchanged
+		if needPush {
+			if err := r.pushBranch(ctx, head, nextState.Commit); err != nil {
+				return nil, err
+			}
+		}
+		if bodyOrTitleChanged || needPush {
+			result.Action = ActionUpdated
+		} else {
+			result.Action = ActionUnchanged
+		}
 	}
 
 	var missingLabels []string
@@ -296,96 +331,52 @@ func (r *PRRunner) closeOrFinish(ctx context.Context, res *PRResult, dryRun bool
 	return res, nil
 }
 
-func (r *PRRunner) filterPending(ctx context.Context, packages []config.Package, rev, branch string) ([]config.Package, []string, map[string]*pendingRelease, error) {
+func (r *PRRunner) filterPending(ctx context.Context, packages []config.Package, rev string) ([]config.Package, []string, error) {
 	tags, err := r.Git.Tags(ctx, "")
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	names := make([]string, len(tags))
 	for i, t := range tags {
 		names[i] = t.Name
 	}
-	superseded := map[string]*pendingRelease{}
 	var (
 		ready   []config.Package
 		waiting []string
+		seen    = map[string]bool{}
 	)
 	for _, pkg := range packages {
 		ver, tagName, err := changelogVersion(ctx, r.Git, pkg, rev, names)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if ver == "" || slices.Contains(names, tagName) {
 			ready = append(ready, pkg)
 			continue
 		}
-		pending, err := locatePending(ctx, r.Git, r.API, r.Planner, r.Config, branch, pkg, rev, ver, tagName)
-		if err != nil {
-			return nil, nil, nil, err
+		if !seen[tagName] {
+			seen[tagName] = true
+			waiting = append(waiting, tagName)
 		}
-		if pending.Stale {
-			// Double-check remote in case it was already tagged externally.
-			_, tagged, err := r.API.Ref(ctx, "tags/"+tagName)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if !tagged {
-				superseded[pkg.Path] = pending
-				ready = append(ready, pkg)
-				continue
-			}
-		}
-		waiting = append(waiting, tagName)
 	}
-	return ready, waiting, superseded, nil
-}
-
-// preserveSupersededFloor ensures re-preparing a stale merged release never
-// drops below the bump size that was previously merged unless --bump overrides it.
-func (r *PRRunner) preserveSupersededFloor(ctx context.Context, releases []PackagePlan, superseded map[string]*pendingRelease, wsOpts WorkspaceOptions) error {
-	for i, rel := range releases {
-		old := superseded[rel.Package.Path]
-		if old == nil {
-			continue
-		}
-		mergedVer, errM := version.Parse(old.Version)
-		nextVer, errN := version.Parse(rel.Version())
-		beforeTag, hasBefore := version.ParseTag(rel.Plan.Releases[0].PreviousTag)
-		if wsOpts.Bump == version.None && errM == nil && errN == nil && hasBefore && nextVer.Core().Compare(mergedVer.Core()) < 0 {
-			lvl := version.Patch
-			if mergedVer.Major > beforeTag.Version.Major {
-				lvl = version.Major
-			} else if mergedVer.Minor > beforeTag.Version.Minor {
-				lvl = version.Minor
-			}
-			opts := wsOpts
-			opts.Bump, opts.Named = lvl, true
-			resized, err := r.Planner.PlanWorkspace(ctx, r.Config, []config.Package{rel.Package}, opts)
-			if err != nil {
-				return err
-			}
-			if len(resized) == 1 {
-				releases[i] = resized[0]
-			}
-		}
-		r.logf("%s was merged behind newer changes; re-preparing as %s.", old.Tag, releases[i].Tag())
-	}
-	return nil
+	return ready, waiting, nil
 }
 
 func (r *PRRunner) prTitle(releases []PackagePlan) string {
 	prefix := r.Config.PullRequestTitle()
-	if len(releases) > 3 {
-		return fmt.Sprintf("%s %d packages", prefix, len(releases))
+	var tags []string
+	seen := map[string]bool{}
+	for _, rel := range releases {
+		if t := rel.Tag(); !seen[t] {
+			seen[t] = true
+			tags = append(tags, t)
+		}
 	}
-	tags := make([]string, len(releases))
-	for i, rel := range releases {
-		tags[i] = rel.Tag()
+	if len(tags) > 3 {
+		return fmt.Sprintf("%s %d packages", prefix, len(releases))
 	}
 	return prefix + " " + strings.Join(tags, ", ")
 }
-
-const maxPRBody = 60000
 
 var stateCommentRe = regexp.MustCompile(`<!-- gh-bump:state (\{.*\}) -->`)
 
@@ -402,84 +393,31 @@ func parsePRState(body string) *prState {
 }
 
 func (r *PRRunner) renderBody(releases []PackagePlan, headBranch string, st prState) string {
-	type item struct {
-		label, tag, notes, included, changelogURL string
-	}
-	items := make([]item, len(releases))
-	for i, rel := range releases {
-		latest := rel.Plan.Latest()
-		var inc string
-		if secs := rel.Plan.Sections(); len(secs) > 1 {
-			inc = changelog.Assemble(secs[:len(secs)-1])
-		}
-		items[i] = item{
-			label:        rel.Package.Name,
-			tag:          latest.Tag,
-			notes:        strings.TrimSpace(latest.Markdown),
-			included:     strings.TrimSpace(inc),
-			changelogURL: r.Planner.Repo.URL() + "/blob/" + headBranch + "/" + rel.Package.ChangelogFile,
-		}
-	}
-
-	type cut struct{ included, notes bool }
-	cuts := make([]cut, len(items))
 	encoded, _ := json.Marshal(st)
+	var b strings.Builder
 
-	for {
-		var b strings.Builder
-		if len(items) == 1 && items[0].label == "" {
-			fmt.Fprintf(&b, "Merging this pull request releases **%s**.\n", items[0].tag)
-		} else {
-			b.WriteString("Merging this pull request releases:\n\n")
-			for _, it := range items {
-				fmt.Fprintf(&b, "- **%s** `%s`\n", it.label, it.tag)
+	if len(releases) == 1 && releases[0].Package.Name == "" {
+		rel := releases[0]
+		clURL := r.Planner.Repo.URL() + "/blob/" + headBranch + "/" + rel.Package.ChangelogFile
+		fmt.Fprintf(&b, "Merging this pull request releases **%s**.\n\n", rel.Tag())
+		fmt.Fprintf(&b, "See [%s](%s) for the release notes.\n", rel.Package.ChangelogFile, clURL)
+	} else {
+		b.WriteString("Merging this pull request releases:\n\n")
+		for _, rel := range releases {
+			clURL := r.Planner.Repo.URL() + "/blob/" + headBranch + "/" + rel.Package.ChangelogFile
+			label := rel.Package.Name
+			if label == "" {
+				label = rel.Package.Path
 			}
-		}
-
-		for i, it := range items {
-			b.WriteString("\n")
-			if cuts[i].notes {
-				fmt.Fprintf(&b, "Release notes for **%s** are too long to display here. See [the changelog](%s).\n", it.tag, it.changelogURL)
-				continue
-			}
-			b.WriteString(it.notes + "\n")
-			if it.included != "" && !cuts[i].included {
-				fmt.Fprintf(&b, "\n<details>\n<summary>Pre-releases included in %s</summary>\n\n%s\n\n</details>\n", it.tag, it.included)
-			}
-		}
-
-		fmt.Fprintf(&b, "\n---\n\n<sub>Managed by <code>gh bump pr</code>.</sub>\n\n<!-- gh-bump:state %s -->\n", encoded)
-		if b.Len() <= maxPRBody {
-			return b.String()
-		}
-
-		// Trim largest expandable details first, then largest full section.
-		best, size, dropNotes := -1, 0, false
-		for i, it := range items {
-			if !cuts[i].notes && !cuts[i].included && len(it.included) > size {
-				best, size = i, len(it.included)
-			}
-		}
-		if best < 0 {
-			dropNotes = true
-			for i, it := range items {
-				if !cuts[i].notes && len(it.notes) > size {
-					best, size = i, len(it.notes)
-				}
-			}
-		}
-		if best < 0 {
-			return b.String()
-		}
-		if dropNotes {
-			cuts[best].notes = true
-		} else {
-			cuts[best].included = true
+			fmt.Fprintf(&b, "- **%s** `%s` — [%s](%s)\n", label, rel.Tag(), rel.Package.ChangelogFile, clURL)
 		}
 	}
+
+	fmt.Fprintf(&b, "\n---\n\n<sub>Managed by <code>gh bump pr</code>.</sub>\n\n<!-- gh-bump:state %s -->\n", encoded)
+	return b.String()
 }
 
-func (r *PRRunner) prepareTree(ctx context.Context, base string, releases []PackagePlan, superseded map[string]*pendingRelease, dryRun bool) ([]github.TreeEntry, error) {
+func (r *PRRunner) prepareTree(ctx context.Context, base string, releases []PackagePlan, dryRun bool) ([]github.TreeEntry, error) {
 	scratch, err := os.MkdirTemp("", "gh-bump-")
 	if err != nil {
 		return nil, err
@@ -493,7 +431,7 @@ func (r *PRRunner) prepareTree(ctx context.Context, base string, releases []Pack
 	defer func() { _ = r.Git.RemoveWorktree(context.WithoutCancel(ctx), wt.Root()) }()
 
 	for _, rel := range releases {
-		if err := r.applyRelease(ctx, wt.Root(), rel, superseded[rel.Package.Path], dryRun); err != nil {
+		if err := r.applyRelease(ctx, wt.Root(), rel, dryRun); err != nil {
 			return nil, err
 		}
 	}
@@ -527,7 +465,7 @@ func (r *PRRunner) prepareTree(ctx context.Context, base string, releases []Pack
 	return entries, nil
 }
 
-func (r *PRRunner) applyRelease(ctx context.Context, root string, rel PackagePlan, superseded *pendingRelease, dryRun bool) error {
+func (r *PRRunner) applyRelease(ctx context.Context, root string, rel PackagePlan, dryRun bool) error {
 	pkg := rel.Package
 	if _, _, err := WriteVersionFiles(root, pkg, rel.Version()); err != nil {
 		return err
@@ -539,20 +477,7 @@ func (r *PRRunner) applyRelease(ctx context.Context, root string, rel PackagePla
 		return err
 	}
 	clText := string(existing)
-	if superseded != nil && superseded.Version != rel.Version() {
-		clText = changelog.Remove(clText, superseded.Version)
-	}
-
-	var sections []changelog.Section
-	allSections := rel.Plan.Sections()
-	for i, sec := range allSections {
-		if i < len(allSections)-1 {
-			if _, found := changelog.Find(clText, sec.Version); found {
-				continue
-			}
-		}
-		sections = append(sections, sec)
-	}
+	sections := changelog.FilterExistingPrereleases(clText, rel.Plan.Sections())
 	if err := os.MkdirAll(filepath.Dir(clPath), 0o755); err != nil {
 		return err
 	}
@@ -586,28 +511,24 @@ func (r *PRRunner) applyRelease(ctx context.Context, root string, rel PackagePla
 }
 
 // WriteVersionFiles updates all detected/configured version files and extra_files
-// for pkg under root, returning changed paths (relative to root) and total files found.
+// for pkg under root (expanding any glob patterns), returning changed paths
+// (relative to root) and total files found.
 func WriteVersionFiles(root string, pkg config.Package, ver string) (written []string, total int, err error) {
 	dir := filepath.Join(root, filepath.FromSlash(pkg.Path))
-	specs := pkg.Files
+	dirFS := os.DirFS(dir)
+	rawSpecs := pkg.Files
 	if pkg.DetectFiles {
-		if specs, err = versionfile.Detect(os.DirFS(dir)); err != nil {
+		if rawSpecs, err = versionfile.Detect(dirFS); err != nil {
 			return nil, 0, err
 		}
 	}
 	if len(pkg.ExtraFiles) > 0 {
-		seen := make(map[string]bool, len(specs))
-		merged := make([]versionfile.Spec, 0, len(specs)+len(pkg.ExtraFiles))
-		for _, s := range specs {
-			seen[s.Path] = true
-			merged = append(merged, s)
-		}
-		for _, s := range pkg.ExtraFiles {
-			if !seen[s.Path] {
-				merged = append(merged, s)
-			}
-		}
-		specs = merged
+		rawSpecs = append(slices.Clone(rawSpecs), pkg.ExtraFiles...)
+	}
+
+	specs, err := expandVersionSpecs(dirFS, pkg.Path, rawSpecs)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	for _, spec := range specs {
@@ -635,6 +556,36 @@ func WriteVersionFiles(root string, pkg config.Package, ver string) (written []s
 		written = append(written, rel)
 	}
 	return written, len(specs), nil
+}
+
+func expandVersionSpecs(dirFS fs.FS, pkgPath string, raw []versionfile.Spec) ([]versionfile.Spec, error) {
+	seen := map[string]bool{}
+	var out []versionfile.Spec
+	for _, spec := range raw {
+		if !strings.ContainsAny(spec.Path, "*?[") {
+			if !seen[spec.Path] {
+				seen[spec.Path] = true
+				out = append(out, spec)
+			}
+			continue
+		}
+		matches, err := fs.Glob(dirFS, spec.Path)
+		if err != nil {
+			return nil, fmt.Errorf("version file %s: %w", path.Join(pkgPath, spec.Path), err)
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("version file %s: pattern matched no files", path.Join(pkgPath, spec.Path))
+		}
+		for _, m := range matches {
+			if !seen[m] {
+				seen[m] = true
+				expanded := spec
+				expanded.Path = m
+				out = append(out, expanded)
+			}
+		}
+	}
+	return out, nil
 }
 
 func writeFileAtomic(filePath string, data []byte, mode fs.FileMode) error {

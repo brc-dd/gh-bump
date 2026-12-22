@@ -95,6 +95,16 @@ func TestVersionAndChangelogCommands(t *testing.T) {
 		t.Errorf("version = %q, want 0.2.0", out)
 	}
 
+	out, _, err = runCLI(t, dir, testEnv(), "version", "--bump", "1.6.0")
+	if err != nil || strings.TrimSpace(out) != "1.6.0" {
+		t.Errorf("version --bump 1.6.0 = %q (%v)", out, err)
+	}
+
+	out, _, err = runCLI(t, dir, testEnv(), "version", "--bump", "prepatch")
+	if err != nil || strings.TrimSpace(out) != "0.1.1-0" {
+		t.Errorf("version --bump prepatch = %q (%v)", out, err)
+	}
+
 	out, _, err = runCLI(t, dir, testEnv(), "version", "--write", "--format", "json")
 	if err != nil {
 		t.Fatalf("version --write: %v", err)
@@ -153,7 +163,9 @@ func TestInitCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(wf), "brc-dd/gh-bump@v1") || !strings.Contains(string(wf), "branches: [main]") {
+	if !strings.Contains(string(wf), "brc-dd/gh-bump@") ||
+		!strings.Contains(string(wf), "branches: [main]") ||
+		!strings.Contains(string(wf), "types: [labeled, unlabeled]") {
 		t.Errorf("unexpected workflow:\n%s", wf)
 	}
 }

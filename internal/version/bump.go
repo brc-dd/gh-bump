@@ -29,20 +29,60 @@ func (l Level) String() string {
 	}
 }
 
-// ParseLevel parses "", "patch", "minor", or "major".
-func ParseLevel(s string) (Level, error) {
+// Bump describes an explicit --bump override: a release level, a pre-release
+// increment (prepatch, preminor, premajor, prerelease), or an exact version.
+type Bump struct {
+	Level      Level
+	Prerelease bool
+	Exact      *Version
+}
+
+// IsSet reports whether b requests an explicit override.
+func (b Bump) IsSet() bool {
+	return b.Level != None || b.Prerelease || b.Exact != nil
+}
+
+func (b Bump) String() string {
+	switch {
+	case b.Exact != nil:
+		return b.Exact.String()
+	case b.Prerelease && b.Level != None:
+		return "pre" + b.Level.String()
+	case b.Prerelease:
+		return "prerelease"
+	case b.Level != None:
+		return b.Level.String()
+	default:
+		return ""
+	}
+}
+
+// ParseBump parses "", a bump keyword (patch, minor, major, prepatch, preminor,
+// premajor, prerelease), or an explicit SemVer 2.0.0 version (with optional "v").
+func ParseBump(s string) (Bump, error) {
 	switch s {
 	case "":
-		return None, nil
+		return Bump{}, nil
 	case "patch":
-		return Patch, nil
+		return Bump{Level: Patch}, nil
 	case "minor":
-		return Minor, nil
+		return Bump{Level: Minor}, nil
 	case "major":
-		return Major, nil
-	default:
-		return None, fmt.Errorf("unknown bump %q: want patch, minor, or major", s)
+		return Bump{Level: Major}, nil
+	case "prepatch":
+		return Bump{Level: Patch, Prerelease: true}, nil
+	case "preminor":
+		return Bump{Level: Minor, Prerelease: true}, nil
+	case "premajor":
+		return Bump{Level: Major, Prerelease: true}, nil
+	case "prerelease":
+		return Bump{Prerelease: true}, nil
 	}
+	v, err := Parse(strings.TrimPrefix(s, "v"))
+	if err == nil && v.Build == "" {
+		return Bump{Exact: &v}, nil
+	}
+	return Bump{}, fmt.Errorf("unknown bump %q: want patch, minor, major, prepatch, preminor, premajor, prerelease, or a semantic version", s)
 }
 
 // LevelFor returns the increment warranted by a user-facing commit.
@@ -95,13 +135,19 @@ func (r Rules) Next(current Version, level Level) Version {
 	return next
 }
 
-// NextPrerelease returns target-<id>.0, or one past the highest target-<id>.N
-// among existing versions.
+// NextPrerelease returns target-<id>.0 (or target-0 when id is empty), or one
+// past the highest matching pre-release among existing versions.
 func NextPrerelease(target Version, id string, existing []Version) Version {
 	next := target.Core()
 	var num uint64
 	for _, v := range existing {
 		if v.Core() != next {
+			continue
+		}
+		if id == "" {
+			if n, ok := parseUint(v.Pre); ok && n >= num {
+				num = n + 1
+			}
 			continue
 		}
 		label, rest, ok := strings.Cut(v.Pre, ".")
@@ -112,6 +158,23 @@ func NextPrerelease(target Version, id string, existing []Version) Version {
 			num = n + 1
 		}
 	}
-	next.Pre = id + "." + strconv.FormatUint(num, 10)
+	if id == "" {
+		next.Pre = strconv.FormatUint(num, 10)
+	} else {
+		next.Pre = id + "." + strconv.FormatUint(num, 10)
+	}
 	return next
+}
+
+// PrereleaseID returns the leading non-numeric identifier of a pre-release
+// version (e.g. "rc" from "1.0.0-rc.2"), or "" for stable or numeric pre-releases.
+func (v Version) PrereleaseID() string {
+	if !v.IsPrerelease() {
+		return ""
+	}
+	first, _, _ := strings.Cut(v.Pre, ".")
+	if first == "" || isAllDigits(first) {
+		return ""
+	}
+	return first
 }

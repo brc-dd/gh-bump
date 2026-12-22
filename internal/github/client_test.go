@@ -83,6 +83,8 @@ func TestClientRESTAndGraphQL(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"object": map[string]any{"sha": sha, "type": "commit"},
 			})
+		case r.Method == "POST" && r.URL.Path == "/repos/acme/app/git/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": strings.Repeat("b", 40)})
 		case r.Method == "GET" && r.URL.Path == "/repos/acme/app/releases/tags/v1.0.0":
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
@@ -113,5 +115,10 @@ func TestClientRESTAndGraphQL(t *testing.T) {
 	rel, err := c.ReleaseByTag(ctx, "v1.0.0")
 	if err != nil || rel == nil || rel.ID != 99 || !rel.Draft {
 		t.Fatalf("ReleaseByTag draft = %+v, %v", rel, err)
+	}
+
+	tagSHA, err := c.CreateTag(ctx, "v1.0.0", "v1.0.0", sha)
+	if err != nil || tagSHA != strings.Repeat("b", 40) {
+		t.Fatalf("CreateTag = %q, %v", tagSHA, err)
 	}
 }

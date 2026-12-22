@@ -27,6 +27,9 @@ func newInitCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Scaffold .github/bump.yml and a release workflow",
+		Long: `Create a starter .github/bump.yml (auto-detecting monorepo packages under
+packages/, crates/, apps/, or libs/) and .github/workflows/bump.yml using the
+gh-bump GitHub Action.`,
 		Example: `  gh bump init
   gh bump init --dry-run
   gh bump init --config-only`,
@@ -145,28 +148,41 @@ func renderInitConfig(packages []string) string {
 }
 
 func renderInitWorkflow(branch string) string {
+	ref := buildVersion()
+	if !strings.HasPrefix(ref, "v") {
+		ref = "main"
+	}
 	return fmt.Sprintf(`name: bump
 
 on:
   push:
     branches: [%s]
+  pull_request:
+    types: [labeled, unlabeled]
 
 permissions:
   contents: write
   pull-requests: write
 
 concurrency:
-  group: gh-bump-${{ github.ref_name }}
+  group: gh-bump-${{ github.event.pull_request.base.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   bump:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'gh-bump/release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: brc-dd/gh-bump@v1
-`, branch)
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
+      - uses: brc-dd/gh-bump@%s
+        with:
+          command: ${{ github.event_name == 'pull_request' && 'pr' || 'auto' }}
+`, branch, ref)
 }

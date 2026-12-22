@@ -25,10 +25,17 @@ func newVersionCmd(env Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print the next version or update version files",
+		Long: `Compute the next semantic version from Conventional Commits since the latest
+reachable release tag, or print the current version with --current.
+
+Use --bump to override the inferred increment with a keyword (patch, minor,
+major, prepatch, preminor, premajor, prerelease) or an explicit SemVer version.
+Use --write to update auto-detected or configured version files in place.`,
 		Example: `  gh bump version
   gh bump version --current
   gh bump version --write
-  gh bump version --prerelease rc --format json`,
+  gh bump version --bump preminor --prerelease rc
+  gh bump version --bump 1.6.0 --format json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runVersion(cmd, env, flags)
@@ -37,7 +44,7 @@ func newVersionCmd(env Env) *cobra.Command {
 	f := cmd.Flags()
 	f.StringArrayVar(&flags.packages, "package", nil, "Filter to package `name` or path (repeatable)")
 	f.StringVar(&flags.prerelease, "prerelease", "", "Pre-release `identifier` (e.g. rc, beta); empty for stable")
-	f.StringVar(&flags.bump, "bump", "", "Override bump size: `patch, minor, or major`")
+	f.StringVar(&flags.bump, "bump", "", "Override bump: `patch|minor|major|prepatch|preminor|premajor|prerelease|<semver>`")
 	f.StringVar(&flags.to, "to", "", "Target `revision` instead of HEAD")
 	f.BoolVar(&flags.current, "current", false, "Print the latest released version instead of the next")
 	f.BoolVarP(&flags.write, "write", "w", false, "Write the next version into version files")
@@ -61,7 +68,7 @@ func runVersion(cmd *cobra.Command, env Env, flags versionFlags) error {
 	if flags.format != "text" && flags.format != "json" {
 		return fmt.Errorf("unknown format %q: want text or json", flags.format)
 	}
-	level, err := version.ParseLevel(flags.bump)
+	bump, err := version.ParseBump(flags.bump)
 	if err != nil {
 		return err
 	}
@@ -90,7 +97,7 @@ func runVersion(cmd *cobra.Command, env Env, flags versionFlags) error {
 	wsOpts := release.WorkspaceOptions{
 		Target: flags.to,
 		Branch: s.currentBranch(cmd),
-		Bump:   level,
+		Bump:   bump,
 		Named:  len(flags.packages) > 0,
 		Now:    env.Now(),
 	}

@@ -26,10 +26,16 @@ func newPRCmd(env Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pr",
 		Short: "Open or update the release pull request",
+		Long: `Open, update, or close the release pull request for the target branch.
+
+The release commit is built on top of the base branch tip in a temporary
+worktree with bumped version files, updated CHANGELOG.md, and post_bump hook
+outputs, then committed via the GitHub API. Explicit --bump and --prerelease
+overrides are preserved across updates until the PR is merged or closed.`,
 		Example: `  gh bump pr
   gh bump pr --dry-run
-  gh bump pr --prerelease rc
-  gh bump pr --format json`,
+  gh bump pr --bump minor
+  gh bump pr --prerelease rc --format json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runPR(cmd, env, flags)
@@ -40,7 +46,7 @@ func newPRCmd(env Env) *cobra.Command {
 	f.StringVar(&flags.base, "base", "", "Base `branch` for the release PR (default: current branch)")
 	f.StringArrayVar(&flags.packages, "package", nil, "Filter to package `name` or path (repeatable)")
 	f.StringVar(&flags.prerelease, "prerelease", "", "Pre-release `identifier` (e.g. rc, beta); empty for stable")
-	f.StringVar(&flags.bump, "bump", "", "Override bump size: `patch, minor, or major`")
+	f.StringVar(&flags.bump, "bump", "", "Override bump: `patch|minor|major|prepatch|preminor|premajor|prerelease|<semver>`")
 	f.BoolVar(&flags.dryRun, "dry-run", false, "Preview without modifying GitHub")
 	f.StringVar(&flags.format, "format", "text", "Output `format`: text or json")
 	return cmd
@@ -68,7 +74,7 @@ func runPR(cmd *cobra.Command, env Env, flags prFlags) error {
 	if flags.format != "text" && flags.format != "json" {
 		return fmt.Errorf("unknown format %q: want text or json", flags.format)
 	}
-	level, err := version.ParseLevel(flags.bump)
+	bump, err := version.ParseBump(flags.bump)
 	if err != nil {
 		return err
 	}
@@ -92,7 +98,7 @@ func runPR(cmd *cobra.Command, env Env, flags prFlags) error {
 	opts := release.PROptions{
 		Base:     base,
 		Packages: flags.packages,
-		Bump:     level,
+		Bump:     bump,
 		DryRun:   flags.dryRun,
 		Now:      env.Now(),
 	}

@@ -340,7 +340,7 @@ func (r *Repo) History(ctx context.Context, rev, filePath string, limit int) ([]
 	return strings.Fields(string(out)), nil
 }
 
-// CreateTag creates a lightweight local tag name at rev. It is idempotent if
+// CreateTag creates an annotated local tag name at rev. It is idempotent if
 // the tag already points to the same commit and errors if it points elsewhere.
 func (r *Repo) CreateTag(ctx context.Context, name, rev string) error {
 	if name == "" || strings.HasPrefix(name, "-") {
@@ -360,8 +360,14 @@ func (r *Repo) CreateTag(ctx context.Context, name, rev string) error {
 	case !errors.Is(err, ErrNotFound):
 		return err
 	}
-	_, err = r.run(ctx, "update-ref", ref, commit, "")
-	return err
+	args := []string{"tag", "-a", "-m", name, "--", name, commit}
+	if _, err := r.run(ctx, args...); err != nil {
+		// Fall back to explicit tagger identity when git user.name/email aren't configured.
+		fallback := append([]string{"-c", "user.name=gh-bump", "-c", "user.email=gh-bump@users.noreply.github.com"}, args...)
+		_, err = r.run(ctx, fallback...)
+		return err
+	}
+	return nil
 }
 
 func revisionInput(include string, exclude []string) (string, error) {
