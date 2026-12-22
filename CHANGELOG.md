@@ -1,0 +1,10 @@
+# Changelog
+
+## 0.1.0 (2026-12-22)
+
+### Features
+
+- add CLI commands including init ([acd5158](https://github.com/brc-dd/gh-bump/commit/acd5158338908c4d0c8cc8315dee96653b3014f307448000e7c7d06c279a192d))
+- add release planner, PR runner, publisher, and hooks ([0e842e3](https://github.com/brc-dd/gh-bump/commit/0e842e3be281e919753956ae4245b47b917417e87bdc95b215640f2462845c2d))
+- add version, commit, and changelog packages ([dfe41ad](https://github.com/brc-dd/gh-bump/commit/dfe41ad2d5e489496b2d5ca5b84887ed91d1934ffb74fc85955b688aee03d948))
+- add versionfile, git, github client, and config packages ([54a75c3](https://github.com/brc-dd/gh-bump/commit/54a75c3ca378d0100bb04b9a21f8e4c8f36a414984d0721ab63981d3c0337ea1))
