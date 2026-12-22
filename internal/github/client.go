@@ -119,6 +119,7 @@ type NewRelease struct {
 
 // ReleaseUpdate modifies a GitHub release. Nil/empty fields are left unchanged.
 type ReleaseUpdate struct {
+	TagName    string
 	Name       *string
 	Body       *string
 	Draft      *bool
@@ -778,7 +779,7 @@ func (c *Client) ReleaseByTag(ctx context.Context, tag string) (*Release, error)
 		return nil, fmt.Errorf("github: list releases for %s: %w", tag, err)
 	}
 	for i := range list {
-		if list[i].TagName == tag {
+		if list[i].TagName == tag || (list[i].Draft && list[i].Name != nil && *list[i].Name == tag) {
 			return list[i].toRelease(), nil
 		}
 	}
@@ -813,6 +814,9 @@ func (c *Client) CreateRelease(ctx context.Context, rel NewRelease) (*Release, e
 // UpdateRelease modifies an existing GitHub release.
 func (c *Client) UpdateRelease(ctx context.Context, id int64, update ReleaseUpdate) (*Release, error) {
 	body := map[string]any{}
+	if update.TagName != "" {
+		body["tag_name"] = update.TagName
+	}
 	if update.Name != nil {
 		body["name"] = *update.Name
 	}

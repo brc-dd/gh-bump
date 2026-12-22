@@ -54,6 +54,7 @@ type ReleaseOptions struct {
 
 // PublishedRelease describes one release created or completed by Releaser.Run.
 type PublishedRelease struct {
+	ID          int64  `json:"id,omitempty"`
 	Package     string `json:"package"`
 	Path        string `json:"path"`
 	Tag         string `json:"tag"`
@@ -296,6 +297,7 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 		update.Body = &readyBody
 	} else {
 		published := false
+		update.TagName = tagName
 		update.Draft = &published
 		latest := rel.Latest
 		if pkg.Release.Latest != nil {
@@ -307,6 +309,7 @@ func (s *releaseRun) releasePackage(ctx context.Context, pkg config.Package) (*P
 	if err != nil {
 		return nil, err
 	}
+	rel.ID = final.ID
 	rel.URL = final.URL
 	return rel, nil
 }

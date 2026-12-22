@@ -23,6 +23,7 @@ jobs:
       released: ${{ steps.release.outputs.released }}
       tag: ${{ steps.release.outputs.tag }}
       latest: ${{ steps.release.outputs.latest }}
+      release_id: ${{ steps.release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -89,9 +90,13 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
           LATEST: ${{ needs.bump.outputs.latest }}
+          RELEASE_ID: ${{ needs.bump.outputs.release_id }}
         run: |
-          release_id="$(gh api "repos/${REPO}/releases?per_page=100" \
-            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft)][0].id // empty")"
+          release_id="$RELEASE_ID"
+          if [ -z "$release_id" ]; then
+            release_id="$(gh api "repos/${REPO}/releases?per_page=100" \
+              --jq "[.[] | select(.draft and (.tag_name == \"${TAG}\" or .name == \"${TAG}\"))][0].id // empty")"
+          fi
           if [ -z "$release_id" ]; then
             echo "::error::Draft release for ${TAG} not found"
             exit 1
@@ -103,7 +108,7 @@ jobs:
               -H "Content-Type: application/octet-stream" \
               --input "$f" >/dev/null
           done
-          args=(-X PATCH "repos/${REPO}/releases/${release_id}" -F draft=false)
+          args=(-X PATCH "repos/${REPO}/releases/${release_id}" -f "tag_name=${TAG}" -F draft=false)
           if [ "$LATEST" = "true" ] || [ "$LATEST" = "false" ]; then
             args+=(-f "make_latest=${LATEST}")
           fi

@@ -88,7 +88,7 @@ func TestClientRESTAndGraphQL(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
 		case r.Method == "GET" && r.URL.Path == "/repos/acme/app/releases":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
-				"id": 99, "tag_name": "v1.0.0", "draft": true, "html_url": "https://github.com/acme/app/releases/tag/v1.0.0",
+				"id": 99, "tag_name": "untagged-abc123", "name": "v1.0.0", "draft": true, "html_url": "https://github.com/acme/app/releases/tag/untagged-abc123",
 			}})
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)

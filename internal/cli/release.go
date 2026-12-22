@@ -121,6 +121,9 @@ func runRelease(cmd *cobra.Command, env Env, flags releaseFlags) error {
 				"channel", first.Channel,
 				"latest", fmt.Sprint(first.Latest),
 			)
+			if first.ID != 0 {
+				outputs = append(outputs, "release_id", fmt.Sprint(first.ID))
+			}
 		}
 	}
 	return errors.Join(runErr, setOutputs(outputs...))
