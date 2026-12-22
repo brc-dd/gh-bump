@@ -80,6 +80,13 @@ func TestReplaceFormats(t *testing.T) {
 			ver:  "1.0.0-rc.1",
 			want: "package app\n\nconst Version = \"1.0.0-rc.1\" // x-gh-bump-version\nconst Other = \"9.9.9\"\n",
 		},
+		{
+			name: "inline annotation with v prefix",
+			spec: versionfile.Spec{Path: "action.yml", Annotation: true},
+			in:   "DEFAULT_VERSION=\"v0.1.3\" # x-gh-bump-version\n",
+			ver:  "0.2.0",
+			want: "DEFAULT_VERSION=\"v0.2.0\" # x-gh-bump-version\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -128,4 +135,58 @@ func TestReplaceRejectsInconsistentValues(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "inconsistent") {
 		t.Errorf("expected inconsistent error, got %v", err)
 	}
+}
+
+func TestReplaceRejectsAmbiguousFiles(t *testing.T) {
+	cases := []struct {
+		name string
+		spec versionfile.Spec
+		in   string
+		want string
+	}{
+		{
+			name: "duplicate JSON key",
+			spec: versionfile.Spec{Path: "package.json"},
+			in:   "{\n  \"version\": \"1.0.0\",\n  \"version\": \"1.0.0\"\n}\n",
+			want: "duplicate key",
+		},
+		{
+			name: "duplicate TOML key",
+			spec: versionfile.Spec{Path: "Cargo.toml"},
+			in:   "[package]\nversion = \"1.0.0\"\nversion = \"1.0.0\"\n",
+			want: "duplicate key",
+		},
+		{
+			name: "duplicate YAML key",
+			spec: versionfile.Spec{Path: "pubspec.yaml"},
+			in:   "version: 1.0.0\nversion: 1.0.0\n",
+			want: "duplicate key",
+		},
+		{
+			name: "multi-document YAML",
+			spec: versionfile.Spec{Path: "Chart.yaml"},
+			in:   "version: 1.0.0\n---\nversion: 2.0.0\n",
+			want: "multiple YAML documents",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := versionfile.Replace(tc.spec, []byte(tc.in), "1.2.0")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Replace error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzReplace(f *testing.F) {
+	f.Add("package.json", `{"version":"1.0.0"}`)
+	f.Add("Cargo.toml", "[package]\nversion = \"1.0.0\"\n")
+	f.Add("pubspec.yaml", "version: 1.0.0\n")
+	f.Fuzz(func(_ *testing.T, path, content string) {
+		switch path {
+		case "package.json", "Cargo.toml", "pubspec.yaml":
+			_, _ = versionfile.Replace(versionfile.Spec{Path: path}, []byte(content), "2.0.0")
+		}
+	})
 }

@@ -22,31 +22,46 @@ func locateJSONKey(file string, content []byte, segs []string) ([]Span, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid JSON: %w", file, err)
 	}
-	val := doc.Find(jsonPointer(segs))
-	if val == nil {
-		return nil, noVersion("%s: key %q not found", file, strings.Join(segs, "."))
+	cur := &doc
+	for i, seg := range segs {
+		obj, ok := cur.Value.(*hujson.Object)
+		if !ok {
+			if i == 0 {
+				return nil, noVersion("%s: key %q not found", file, strings.Join(segs, "."))
+			}
+			return nil, fmt.Errorf("%s:%d: %q is not an object", file, lineOf(content, bom+cur.StartOffset), strings.Join(segs[:i], "."))
+		}
+		var next *hujson.Value
+		for j := range obj.Members {
+			m := &obj.Members[j]
+			lit, ok := m.Name.Value.(hujson.Literal)
+			if !ok || lit.String() != seg {
+				continue
+			}
+			if next != nil {
+				return nil, fmt.Errorf("%s:%d: duplicate key %q", file, lineOf(content, bom+m.Name.StartOffset), strings.Join(segs[:i+1], "."))
+			}
+			next = &m.Value
+		}
+		if next == nil {
+			return nil, noVersion("%s: key %q not found", file, strings.Join(segs, "."))
+		}
+		cur = next
 	}
-	lit, ok := val.Value.(hujson.Literal)
+	lit, ok := cur.Value.(hujson.Literal)
 	if !ok || lit.Kind() != '"' {
-		return nil, fmt.Errorf("%s:%d: %q is not a string", file, lineOf(content, bom+val.StartOffset), strings.Join(segs, "."))
+		return nil, fmt.Errorf("%s:%d: %q is not a string", file, lineOf(content, bom+cur.StartOffset), strings.Join(segs, "."))
 	}
 	if bytes.IndexByte(lit, '\\') >= 0 {
-		return nil, fmt.Errorf("%s:%d: %q contains escape sequences", file, lineOf(content, bom+val.StartOffset), strings.Join(segs, "."))
+		return nil, fmt.Errorf("%s:%d: %q contains escape sequences", file, lineOf(content, bom+cur.StartOffset), strings.Join(segs, "."))
 	}
-	return []Span{{Start: bom + val.StartOffset + 1, End: bom + val.EndOffset - 1}}, nil
-}
-
-func jsonPointer(segs []string) string {
-	var b strings.Builder
-	for _, s := range segs {
-		b.WriteByte('/')
-		b.WriteString(strings.NewReplacer("~", "~0", "/", "~1").Replace(s))
-	}
-	return b.String()
+	return []Span{{Start: bom + cur.StartOffset + 1, End: bom + cur.EndOffset - 1}}, nil
 }
 
 type tomlHit struct {
 	found     bool
+	dup       bool
+	dupOffset int
 	kind      string
 	span      Span
 	multiline bool
@@ -104,6 +119,9 @@ func lookupTOML(file string, content []byte, target []string) (tomlHit, error) {
 	if err := p.Error(); err != nil {
 		return tomlHit{}, fmt.Errorf("%s: invalid TOML: %w", file, err)
 	}
+	if hit.dup {
+		return tomlHit{}, fmt.Errorf("%s:%d: duplicate key %q", file, lineOf(content, hit.dupOffset), strings.Join(target, "."))
+	}
 	return hit, nil
 }
 
@@ -130,6 +148,12 @@ func matchTOMLValue(src []byte, bom int, path []string, val *unstable.Node, targ
 				}
 			}
 		}
+		return
+	}
+
+	if hit.found {
+		hit.dup = true
+		hit.dupOffset = bom + int(val.Raw.Offset)
 		return
 	}
 
@@ -201,6 +225,12 @@ func locateYAMLKey(file string, content []byte, segs []string) ([]Span, error) {
 		}
 		return nil, fmt.Errorf("%s: invalid YAML: %w", file, err)
 	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("%s: multiple YAML documents are not supported", file)
+	} else if !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: invalid YAML: %w", file, err)
+	}
 	if len(doc.Content) == 0 {
 		return nil, noVersion("%s: key %q not found", file, strings.Join(segs, "."))
 	}
@@ -215,8 +245,10 @@ func locateYAMLKey(file string, content []byte, segs []string) ([]Span, error) {
 		for j := 0; j+1 < len(node.Content); j += 2 {
 			k := node.Content[j]
 			if k.Kind == yaml.ScalarNode && k.Value == seg {
+				if next != nil {
+					return nil, fmt.Errorf("%s:%d: duplicate key %q", file, k.Line, strings.Join(segs[:i+1], "."))
+				}
 				next = node.Content[j+1]
-				break
 			}
 		}
 		if next == nil {
@@ -361,7 +393,7 @@ func locatePattern(file, pattern string, content []byte) ([]Span, error) {
 
 var (
 	annotationMarkerRe = regexp.MustCompile(`x-(?:gh-bump|release-please)-version\b`)
-	semverInlineRe     = regexp.MustCompile(`\b\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?`)
+	semverInlineRe     = regexp.MustCompile(`(?:^|[^0-9A-Za-z_])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)`)
 )
 
 func locateAnnotation(file string, content []byte) ([]Span, error) {
@@ -376,11 +408,11 @@ func locateAnnotation(file string, content []byte) ([]Span, error) {
 		}
 		line := content[offset:end]
 		if annotationMarkerRe.Match(line) {
-			loc := semverInlineRe.FindIndex(line)
+			loc := semverInlineRe.FindSubmatchIndex(line)
 			if loc == nil {
 				return nil, fmt.Errorf("%s:%d: annotation line contains no semantic version", file, lineOf(content, offset))
 			}
-			spans = append(spans, Span{Start: offset + loc[0], End: offset + loc[1]})
+			spans = append(spans, Span{Start: offset + loc[2], End: offset + loc[3]})
 		}
 		offset = end + 1
 	}
