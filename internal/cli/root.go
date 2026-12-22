@@ -111,7 +111,13 @@ your own hook commands.`,
 	return root
 }
 
+// Version can be overridden at build time via -ldflags "-X github.com/brc-dd/gh-bump/internal/cli.Version=vX.Y.Z".
+var Version string
+
 func buildVersion() string {
+	if Version != "" {
+		return Version
+	}
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		return info.Main.Version
 	}
