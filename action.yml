@@ -12,12 +12,17 @@ inputs:
       and "auto" runs release then pr.
     default: auto
   args:
-    description: Extra CLI arguments passed to "gh bump pr" and "gh bump release" (e.g. "--package core").
+    description: Extra CLI arguments passed to both "gh bump pr" and "gh bump release" (e.g. "--package core").
+    default: ""
+  pr-args:
+    description: Extra CLI arguments passed only to "gh bump pr" (e.g. "--bump minor --prerelease rc").
+    default: ""
+  release-args:
+    description: Extra CLI arguments passed only to "gh bump release" (e.g. "--skip-hooks").
     default: ""
   version:
     description: >-
-      Version of gh-bump to install (e.g. v1.2.3). Defaults to the ref this action is invoked with when pinned to a
-      release tag or major tag, or the latest release otherwise.
+      Version of gh-bump to install (e.g. v1.2.3). Defaults to the action's own release version.
     default: ""
   token:
     description: >-
@@ -46,6 +51,9 @@ outputs:
   latest:
     description: '"true" when the first release is the newest stable release of its package.'
     value: ${{ steps.run.outputs.latest }}
+  release-id:
+    description: GitHub Release ID of the first release made.
+    value: ${{ steps.run.outputs.release_id }}
   pr-action:
     description: Release PR action (created, updated, unchanged, closed, none, pending, stale).
     value: ${{ steps.run.outputs.action }}
@@ -70,6 +78,7 @@ runs:
         if gh bump --version >/dev/null 2>&1; then
           exit 0
         fi
+        DEFAULT_VERSION="v0.1.3" # x-gh-bump-version
         if [ -z "$ACTION_REF" ]; then
           case "$GITHUB_ACTION_PATH" in
             */_actions/*/*/*) ACTION_REF="${GITHUB_ACTION_PATH#*/_actions/*/*/}" ;;
@@ -80,6 +89,8 @@ runs:
         elif [ -z "$VERSION" ] && [[ "$ACTION_REF" =~ ^v[0-9]+$ ]]; then
           VERSION="$(gh release list --repo "${EXTENSION:-brc-dd/gh-bump}" --exclude-drafts --exclude-pre-releases \
             --limit 100 --json tagName --jq "[.[].tagName | select(startswith(\"$ACTION_REF.\"))][0] // \"\"" || true)"
+        elif [ -z "$VERSION" ]; then
+          VERSION="$DEFAULT_VERSION"
         fi
         if [ -n "$VERSION" ]; then
           gh extension install "${EXTENSION:-brc-dd/gh-bump}" --pin "$VERSION"
@@ -94,20 +105,24 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         COMMAND: ${{ inputs.command }}
         ARGS: ${{ inputs.args }}
+        PR_ARGS: ${{ inputs.pr-args }}
+        RELEASE_ARGS: ${{ inputs.release-args }}
       run: |
         set -o noglob
         read -r -a extra_args <<< "$ARGS"
+        read -r -a extra_pr_args <<< "$PR_ARGS"
+        read -r -a extra_release_args <<< "$RELEASE_ARGS"
         case "$COMMAND" in
           release)
-            gh bump release "${extra_args[@]}"
+            gh bump release "${extra_args[@]}" "${extra_release_args[@]}"
             ;;
           pr)
-            gh bump pr "${extra_args[@]}"
+            gh bump pr "${extra_args[@]}" "${extra_pr_args[@]}"
             ;;
           auto)
             status=0
-            gh bump release "${extra_args[@]}" || status=$?
-            gh bump pr "${extra_args[@]}" || status=$?
+            gh bump release "${extra_args[@]}" "${extra_release_args[@]}" || status=$?
+            gh bump pr "${extra_args[@]}" "${extra_pr_args[@]}" || status=$?
             exit "$status"
             ;;
           *)
