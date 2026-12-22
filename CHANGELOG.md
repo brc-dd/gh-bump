@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0](https://github.com/brc-dd/gh-bump/compare/v0.1.3...v0.2.0) (2026-12-22)
+
+### Features
+
+- **action:** pin binary version, add pr-args/release-args, and drop reusable workflow ([1d6659d](https://github.com/brc-dd/gh-bump/commit/1d6659d0506680314312087bad20c6bf945f0edaed7b21450210e597a1b71927))
+- **config:** add globs, depends_on, shared-tag fixed groups, and channel overrides ([2f72d54](https://github.com/brc-dd/gh-bump/commit/2f72d5417ab45626276fb2319058eed0773e610088be09189d5506bd2a40788f))
+- **release:** add extended --bump, annotated tags, dependency bumps, and minimal PR flow ([efb2cea](https://github.com/brc-dd/gh-bump/commit/efb2cea2a2b6721226a69530da78b48d1280819f702ddccd927b9d4a64ff14d6))
+
+### Bug Fixes
+
+- **changelog:** improve breaking links, URL shortening, escaping, and splicing ([683af97](https://github.com/brc-dd/gh-bump/commit/683af979e7c097fe3d6f651e132bda32a1ae8d8070e138cd309c2ee709407cbe))
+- **commit:** handle indented code fences and multi-line HTML comments ([a582bec](https://github.com/brc-dd/gh-bump/commit/a582bec13ec5abc51a08aa0e592742b75fc7f3173fdca3a030e06fb22ce25d07))
+- **versionfile:** reject duplicate keys and multi-doc YAML, allow v-prefixed annotations ([a99359d](https://github.com/brc-dd/gh-bump/commit/a99359da20240c3d653ee256aeb3055f83170c95346604efee2b876398e1fe69))
+
 ## [0.1.3](https://github.com/brc-dd/gh-bump/compare/v0.1.2...v0.1.3) (2026-12-22)
 
 ### Bug Fixes
