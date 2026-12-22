@@ -116,6 +116,7 @@ type PullRequest struct {
 type Release struct {
 	Draft              bool   `yaml:"draft"`
 	Latest             *bool  `yaml:"latest"`
+	Channel            string `yaml:"channel"`
 	DiscussionCategory string `yaml:"discussion_category"`
 	SkipGitHubRelease  bool   `yaml:"skip_github_release"`
 }
@@ -127,6 +128,7 @@ type Branches []Branch
 type Branch struct {
 	Pattern    string  `yaml:"-"`
 	Prerelease *string `yaml:"prerelease"`
+	Channel    *string `yaml:"channel"`
 }
 
 // UnmarshalYAML preserves YAML key order for branch glob matching.
@@ -158,6 +160,7 @@ type PackageConfig struct {
 	Release      *Release         `yaml:"release"`
 	Paths        []string         `yaml:"paths"`
 	ExcludePaths []string         `yaml:"exclude_paths"`
+	DependsOn    []string         `yaml:"depends_on"`
 }
 
 // PackageChangelog overrides changelog location for a package.
@@ -167,9 +170,10 @@ type PackageChangelog struct {
 
 // GroupConfig synchronizes versions across a set of monorepo packages.
 type GroupConfig struct {
-	Name     string    `yaml:"name"`
-	Mode     GroupMode `yaml:"mode"` // "fixed" (default) or "linked"
-	Packages []string  `yaml:"packages"`
+	Name      string    `yaml:"name"`
+	Mode      GroupMode `yaml:"mode"` // "fixed" (default) or "linked"
+	TagPrefix *string   `yaml:"tag_prefix"`
+	Packages  []string  `yaml:"packages"`
 }
 
 // Package is a fully resolved releasable unit.
@@ -179,6 +183,7 @@ type Package struct {
 	TagPrefix     *string
 	Paths         []string
 	ExcludePaths  []string
+	DependsOn     []string // canonical paths of packages this package depends on
 	ChangelogFile string
 	Files         []versionfile.Spec
 	ExtraFiles    []versionfile.Spec
@@ -189,9 +194,10 @@ type Package struct {
 
 // Group is a resolved package version group.
 type Group struct {
-	Name  string
-	Mode  GroupMode
-	Paths []string // package paths belonging to this group
+	Name      string
+	Mode      GroupMode
+	TagPrefix *string
+	Paths     []string // package paths belonging to this group
 }
 
 // Load reads config from filePath (if non-empty) or searches Locations under root.
@@ -224,12 +230,40 @@ func Parse(data []byte, name string) (*Config, error) {
 		if strings.Contains(err.Error(), "no documents in stream") {
 			return &Config{}, nil
 		}
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, formatYAMLError(name, err)
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return &cfg, nil
+}
+
+var (
+	yamlUnknownFieldRe = regexp.MustCompile(`^line (\d+): field (\S+) not found in type .+$`)
+	yamlLineErrRe      = regexp.MustCompile(`^(?:yaml: )?line (\d+): (.+)$`)
+)
+
+func formatYAMLError(name string, err error) error {
+	var typeErr *yaml.TypeError
+	if errors.As(err, &typeErr) && len(typeErr.Errors) > 0 {
+		out := make([]error, 0, len(typeErr.Errors))
+		for _, msg := range typeErr.Errors {
+			out = append(out, fmt.Errorf("%s", rewriteYAMLLine(name, msg)))
+		}
+		return errors.Join(out...)
+	}
+	return fmt.Errorf("%s", rewriteYAMLLine(name, err.Error()))
+}
+
+func rewriteYAMLLine(name, msg string) string {
+	trimmed := strings.TrimSpace(msg)
+	if m := yamlUnknownFieldRe.FindStringSubmatch(trimmed); m != nil {
+		return fmt.Sprintf("%s:%s: unknown key %q", name, m[1], m[2])
+	}
+	if m := yamlLineErrRe.FindStringSubmatch(trimmed); m != nil {
+		return fmt.Sprintf("%s:%s: %s", name, m[1], m[2])
+	}
+	return fmt.Sprintf("%s: %s", name, trimmed)
 }
 
 // ChangelogFile returns the configured default changelog filename.
@@ -252,6 +286,23 @@ func (c *Config) Prerelease(branch string) string {
 		}
 	}
 	return c.Versioning.Prerelease
+}
+
+// Channel returns an explicit release channel override for branch (and pkg),
+// or "" to use the automatic channel calculation.
+func (c *Config) Channel(branch string, pkg Package) string {
+	for _, b := range c.Branches {
+		if b.Channel == nil {
+			continue
+		}
+		if ok, err := path.Match(b.Pattern, branch); err == nil && ok {
+			return *b.Channel
+		}
+	}
+	if pkg.Release.Channel != "" {
+		return pkg.Release.Channel
+	}
+	return c.Release.Channel
 }
 
 // BumpRules returns the pre-1.0.0 bump rules.
@@ -383,7 +434,51 @@ func (c *Config) ResolvePackages() []Package {
 		}
 		pkgs = append(pkgs, pkg)
 	}
+
+	// Apply shared tag_prefix from fixed groups and resolve depends_on references.
+	for _, g := range c.Groups {
+		mode := g.Mode
+		if mode == "" {
+			mode = GroupFixed
+		}
+		if mode != GroupFixed || g.TagPrefix == nil {
+			continue
+		}
+		for i := range pkgs {
+			if matchesAny(pkgs[i], g.Packages) && c.Packages[keys[i]].TagPrefix == nil {
+				pkgs[i].TagPrefix = g.TagPrefix
+			}
+		}
+	}
+	byName := make(map[string]string, len(pkgs))
+	byPath := make(map[string]bool, len(pkgs))
+	for _, p := range pkgs {
+		if p.Name != "" {
+			byName[p.Name] = p.Path
+		}
+		byPath[p.Path] = true
+	}
+	for i, k := range keys {
+		seen := map[string]bool{}
+		for _, dep := range c.Packages[k].DependsOn {
+			if target, ok := resolvePackageRef(dep, byName, byPath); ok && !seen[target] {
+				seen[target] = true
+				pkgs[i].DependsOn = append(pkgs[i].DependsOn, target)
+			}
+		}
+	}
 	return pkgs
+}
+
+func resolvePackageRef(ref string, byName map[string]string, byPath map[string]bool) (string, bool) {
+	if target, ok := byName[ref]; ok {
+		return target, true
+	}
+	cleaned := path.Clean(ref)
+	if byPath[cleaned] {
+		return cleaned, true
+	}
+	return "", false
 }
 
 // ResolveGroups resolves configured package groups against ResolvePackages.
@@ -404,7 +499,7 @@ func (c *Config) ResolveGroups() []Group {
 				paths = append(paths, pkg.Path)
 			}
 		}
-		groups = append(groups, Group{Name: g.Name, Mode: mode, Paths: paths})
+		groups = append(groups, Group{Name: g.Name, Mode: mode, TagPrefix: g.TagPrefix, Paths: paths})
 	}
 	return groups
 }
@@ -490,6 +585,9 @@ func (c *Config) validate() error {
 	if strings.ContainsAny(c.Release.DiscussionCategory, "\r\n") {
 		add("release.discussion_category: must be a single line")
 	}
+	if strings.ContainsAny(c.Release.Channel, " \t\r\n") {
+		add("release.channel: %q must not contain whitespace", c.Release.Channel)
+	}
 	c.validatePackagesAndGroups(add)
 	return errors.Join(errs...)
 }
@@ -563,6 +661,9 @@ func (c *Config) validateVersioning(add func(string, ...any)) {
 		if b.Prerelease != nil && *b.Prerelease != "" && !prereleaseIDRe.MatchString(*b.Prerelease) {
 			add("branches.%s.prerelease: %q is not a valid pre-release identifier", b.Pattern, *b.Prerelease)
 		}
+		if b.Channel != nil && strings.ContainsAny(*b.Channel, " \t\r\n") {
+			add("branches.%s.channel: %q must not contain whitespace", b.Pattern, *b.Channel)
+		}
 	}
 }
 
@@ -576,6 +677,11 @@ func validateFiles(add func(string, ...any), key string, files []File) {
 		}
 		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
 			add("%s: %q must be inside the package", at, f.Path)
+		}
+		if strings.ContainsAny(f.Path, "*?[") {
+			if _, err := path.Match(f.Path, ""); err != nil {
+				add("%s: invalid glob pattern %q", at, f.Path)
+			}
 		}
 		cleaned := path.Clean(f.Path)
 		if seen[cleaned] {
@@ -686,40 +792,26 @@ func (c *Config) validatePackagesAndGroups(add func(string, ...any)) {
 		if entry.Hooks != nil {
 			validateHooks(add, at+".hooks", *entry.Hooks)
 		}
+		if entry.Release != nil && strings.ContainsAny(entry.Release.Channel, " \t\r\n") {
+			add("%s.release.channel: %q must not contain whitespace", at, entry.Release.Channel)
+		}
+		for i, p := range entry.Paths {
+			if strings.TrimSpace(p) == "" {
+				add("%s.paths[%d]: must not be empty", at, i)
+			}
+		}
+		for i, p := range entry.ExcludePaths {
+			if strings.TrimSpace(p) == "" {
+				add("%s.exclude_paths[%d]: must not be empty", at, i)
+			}
+		}
 	}
 	if !valid {
 		return
 	}
 
 	pkgs := c.ResolvePackages()
-	if len(c.Packages) > 0 {
-		names, prefixes, changelogs := map[string]string{}, map[string]string{}, map[string]string{}
-		for _, pkg := range pkgs {
-			at := fmt.Sprintf("packages[%q]", dirs[pkg.Path])
-			if prev, dup := names[pkg.Name]; dup {
-				add("%s.name: duplicate package name %q (also in %s)", at, pkg.Name, prev)
-			}
-			names[pkg.Name] = at
-
-			prefix := "\x00detect"
-			if pkg.TagPrefix != nil {
-				prefix = *pkg.TagPrefix
-				if err := validateTagPrefix(prefix); err != nil {
-					add("%s.tag_prefix: %w", at, err)
-				}
-			}
-			if prev, dup := prefixes[prefix]; dup {
-				add("%s.tag_prefix: conflicts with %s", at, prev)
-			}
-			prefixes[prefix] = at
-
-			if prev, dup := changelogs[pkg.ChangelogFile]; dup {
-				add("%s.changelog.file: %q conflicts with %s", at, pkg.ChangelogFile, prev)
-			}
-			changelogs[pkg.ChangelogFile] = at
-		}
-	}
-
+	fixedGroupOf := map[string]string{}
 	if len(c.Groups) > 0 && len(c.Packages) == 0 {
 		add("groups: requires packages to be configured")
 		return
@@ -735,8 +827,19 @@ func (c *Config) validatePackagesAndGroups(add func(string, ...any)) {
 		}
 		groupNames[g.Name] = true
 
-		if g.Mode != "" && g.Mode != GroupFixed && g.Mode != GroupLinked {
+		mode := g.Mode
+		if mode == "" {
+			mode = GroupFixed
+		}
+		if mode != GroupFixed && mode != GroupLinked {
 			add("%s.mode: %q must be fixed or linked", at, g.Mode)
+		}
+		if g.TagPrefix != nil {
+			if mode != GroupFixed {
+				add("%s.tag_prefix: only allowed on fixed groups", at)
+			} else if err := validateTagPrefix(*g.TagPrefix); err != nil {
+				add("%s.tag_prefix: %w", at, err)
+			}
 		}
 		if len(g.Packages) == 0 {
 			add("%s.packages: must list at least one package", at)
@@ -750,12 +853,110 @@ func (c *Config) validatePackagesAndGroups(add func(string, ...any)) {
 					add("%s: package %q already belongs to group %q", at, pkg.Path, prev)
 				}
 				memberOf[pkg.Path] = g.Name
+				if mode == GroupFixed {
+					fixedGroupOf[pkg.Path] = g.Name
+				}
 			}
 		}
 		if matched < 2 {
 			add("%s.packages: must match at least two configured packages (matched %d)", at, matched)
 		}
 	}
+
+	if len(c.Packages) > 0 {
+		type prefixOwner struct {
+			at    string
+			group string
+		}
+		names, prefixes, changelogs := map[string]string{}, map[string]prefixOwner{}, map[string]string{}
+		byName := map[string]string{}
+		byPath := map[string]bool{}
+		for _, pkg := range pkgs {
+			byName[pkg.Name] = pkg.Path
+			byPath[pkg.Path] = true
+		}
+
+		for _, pkg := range pkgs {
+			at := fmt.Sprintf("packages[%q]", dirs[pkg.Path])
+			if prev, dup := names[pkg.Name]; dup {
+				add("%s.name: duplicate package name %q (also in %s)", at, pkg.Name, prev)
+			}
+			names[pkg.Name] = at
+
+			prefix := "\x00detect"
+			if pkg.TagPrefix != nil {
+				prefix = *pkg.TagPrefix
+				if err := validateTagPrefix(prefix); err != nil {
+					add("%s.tag_prefix: %w", at, err)
+				}
+			}
+			fg := fixedGroupOf[pkg.Path]
+			if prev, dup := prefixes[prefix]; dup && (fg == "" || prev.group != fg) {
+				add("%s.tag_prefix: conflicts with %s", at, prev.at)
+			} else if !dup {
+				prefixes[prefix] = prefixOwner{at: at, group: fg}
+			}
+
+			if prev, dup := changelogs[pkg.ChangelogFile]; dup {
+				add("%s.changelog.file: %q conflicts with %s", at, pkg.ChangelogFile, prev)
+			}
+			changelogs[pkg.ChangelogFile] = at
+
+			rawDeps := c.Packages[dirs[pkg.Path]].DependsOn
+			for i, dep := range rawDeps {
+				if strings.TrimSpace(dep) == "" {
+					add("%s.depends_on[%d]: must not be empty", at, i)
+					continue
+				}
+				target, ok := resolvePackageRef(dep, byName, byPath)
+				if !ok {
+					add("%s.depends_on[%d]: unknown package %q", at, i, dep)
+				} else if target == pkg.Path {
+					add("%s.depends_on[%d]: package cannot depend on itself", at, i)
+				}
+			}
+		}
+
+		if cycle := findDependencyCycle(pkgs); len(cycle) > 0 {
+			add("packages: dependency cycle: %s", strings.Join(cycle, " -> "))
+		}
+	}
+}
+
+func findDependencyCycle(pkgs []Package) []string {
+	deps := make(map[string][]string, len(pkgs))
+	for _, p := range pkgs {
+		deps[p.Path] = p.DependsOn
+	}
+	state := make(map[string]int, len(pkgs)) // 0=unvisited, 1=visiting, 2=done
+	var stack []string
+	var dfs func(string) []string
+	dfs = func(u string) []string {
+		state[u] = 1
+		stack = append(stack, u)
+		for _, v := range deps[u] {
+			switch state[v] {
+			case 1:
+				idx := slices.Index(stack, v)
+				return append(slices.Clone(stack[idx:]), v)
+			case 0:
+				if c := dfs(v); len(c) > 0 {
+					return c
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[u] = 2
+		return nil
+	}
+	for _, p := range pkgs {
+		if state[p.Path] == 0 {
+			if c := dfs(p.Path); len(c) > 0 {
+				return c
+			}
+		}
+	}
+	return nil
 }
 
 func validateRefName(name string) error {

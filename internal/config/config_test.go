@@ -73,11 +73,18 @@ func TestParseValidationErrors(t *testing.T) {
 		yaml string
 		want string
 	}{
-		{"unknown key", "unknown_key: true\n", "unknown_key"},
+		{"unknown key", "pakages: {}\n", `bump.yml:1: unknown key "pakages"`},
 		{"bad initial version", "versioning:\n  initial: 1.0.0-rc.1\n", "versioning.initial"},
 		{"bad group mode", "packages:\n  a: {}\n  b: {}\ngroups:\n  - name: g\n    mode: weird\n    packages: [a, b]\n", "must be fixed or linked"},
 		{"duplicate group member", "packages:\n  a: {}\n  b: {}\ngroups:\n  - name: g1\n    packages: [a, b]\n  - name: g2\n    packages: [a, b]\n", "already belongs"},
 		{"pattern without version group", "extra_files:\n  - path: foo.txt\n    pattern: 'v(\\d+)'\n", "named group"},
+		{"blank paths entry", "packages:\n  a:\n    paths: ['  ']\n", "must not be empty"},
+		{"blank exclude_paths entry", "packages:\n  a:\n    exclude_paths: ['']\n", "must not be empty"},
+		{"bad glob in files", "files:\n  - 'packages/[/package.json'\n", "invalid glob"},
+		{"unknown depends_on", "packages:\n  a:\n    depends_on: [missing]\n", "unknown package"},
+		{"self depends_on", "packages:\n  a:\n    depends_on: [a]\n", "cannot depend on itself"},
+		{"cycle depends_on", "packages:\n  a:\n    depends_on: [b]\n  b:\n    depends_on: [a]\n", "dependency cycle"},
+		{"tag_prefix on linked group", "packages:\n  a: {}\n  b: {}\ngroups:\n  - name: g\n    mode: linked\n    tag_prefix: v\n    packages: [a, b]\n", "only allowed on fixed groups"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,5 +93,42 @@ func TestParseValidationErrors(t *testing.T) {
 				t.Errorf("Parse error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSharedTagGroupDependsOnAndChannel(t *testing.T) {
+	raw := `
+branches:
+  next:
+    prerelease: alpha
+    channel: next
+packages:
+  packages/core: {}
+  packages/algolia:
+    depends_on: [core]
+groups:
+  - name: all
+    mode: fixed
+    tag_prefix: v
+    packages: ["packages/*"]
+`
+	cfg, err := config.Parse([]byte(raw), ".github/bump.yml")
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	pkgs := cfg.ResolvePackages()
+	if len(pkgs) != 2 {
+		t.Fatalf("len(pkgs) = %d, want 2", len(pkgs))
+	}
+	for _, p := range pkgs {
+		if p.TagPrefix == nil || *p.TagPrefix != "v" {
+			t.Errorf("%s TagPrefix = %v, want v", p.Name, p.TagPrefix)
+		}
+	}
+	if !slices.Equal(pkgs[0].DependsOn, []string{"packages/core"}) {
+		t.Errorf("algolia DependsOn = %v, want [packages/core]", pkgs[0].DependsOn)
+	}
+	if got := cfg.Channel("next", pkgs[0]); got != "next" {
+		t.Errorf("Channel(next) = %q, want next", got)
 	}
 }
