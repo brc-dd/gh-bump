@@ -14,7 +14,7 @@ A GitHub CLI extension and GitHub Action for automated versioning, changelogs, r
 1. **Push commits** to your release branch using [Conventional Commits](https://www.conventionalcommits.org/).
 2. **`gh bump pr`** opens (or updates) a single release pull request with bumped version files, updated `CHANGELOG.md`, and any `post_bump` hook outputs (such as lockfile updates). The commit is created via the GitHub API on top of your base branch tip, so it never has merge conflicts.
 3. **Merge the PR** when you're ready to ship.
-4. **`gh bump release`** sees the new untagged version in `CHANGELOG.md`, creates the git tag, creates a draft GitHub Release, runs `post_tag` hooks in a clean worktree of that tag, and publishes the release.
+4. **`gh bump release`** sees the new untagged version in `CHANGELOG.md`, creates an annotated git tag, creates a draft GitHub Release, runs `post_tag` hooks in a clean worktree of that tag, and publishes the release.
 
 ## Install
 
@@ -38,31 +38,42 @@ name: bump
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [labeled, unlabeled]
 
 permissions:
   contents: write
   pull-requests: write
 
 concurrency:
-  group: gh-bump-${{ github.ref_name }}
+  group: gh-bump-${{ github.event.pull_request.base.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   bump:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (startsWith(github.head_ref, 'gh-bump/release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
       - uses: brc-dd/gh-bump@v0.1.3
+        with:
+          command: ${{ github.event_name == 'pull_request' && 'pr' || 'auto' }}
 ```
 
-> **Tip:** Pull requests created with the default `GITHUB_TOKEN` do not trigger other CI workflows. Pass a GitHub App token or PAT via `token:` if you want checks to run on release PRs.
+> **Note on `GITHUB_TOKEN`:**
+> - Workflows on release PRs opened with the default `GITHUB_TOKEN` either do not start or wait for manual approval (`action_required`). Pass a GitHub App token or PAT via `token:` if you want CI checks to run automatically on release PRs.
+> - Tags created with `GITHUB_TOKEN` do not trigger `on: push: tags` workflows. Run publishing inside `post_tag` hooks, chain a downstream job using the action's `released` and `tag` outputs, or pass a GitHub App token / PAT.
 
 ## Commands
 
-All commands accept `--config <file>` (default `.github/bump.yml` or `.github/bump.yaml`), repeatable `--package <name|path>`, and `--format json`.
+All commands accept `--config <file>` (default `.github/bump.yml` or `.github/bump.yaml`), repeatable `--package <name|path>`, and `--format json`. Run `gh bump <command> --help` for full details.
 
 | Command | What it does |
 | --- | --- |
@@ -78,13 +89,17 @@ All commands accept `--config <file>` (default `.github/bump.yml` or `.github/bu
 # See what the next version would be
 gh bump version
 
+# Force an explicit version or pre-release increment
+gh bump version --bump 1.6.0
+gh bump version --bump preminor --prerelease rc
+
 # Preview release notes without calling GitHub
 gh bump changelog --offline
 
 # Preview the release PR without touching GitHub
 gh bump pr --dry-run
 
-# Cut a release candidate
+# Cut a release candidate PR
 gh bump pr --prerelease rc
 
 # Release whatever is ready in CHANGELOG.md
@@ -96,9 +111,9 @@ gh bump release
 Versions follow strict SemVer 2.0.0 (`MAJOR.MINOR.PATCH`), ignoring floating tags like `v1`.
 
 - **From commits:** `BREAKING CHANGE:` / `!` → major (minor while `0.x` by default), `feat` → minor, other listed types (`fix`, `perf`, `revert`) → patch. Reverted commits cancel out with their reverts.
-- **PR labels:** Add `bump:major`, `bump:minor`, or `bump:patch` to an open release PR to override its bump size on the next run.
+- **CLI `--bump`:** Accepts `patch`, `minor`, `major`, `prepatch`, `preminor`, `premajor`, `prerelease`, or an explicit semantic version (e.g. `1.6.0` or `0.27.0-0`). On `gh bump pr`, explicit `--bump` and `--prerelease` overrides are preserved in the PR across subsequent pushes until the PR is merged or closed.
+- **PR labels:** Add `bump:major`, `bump:minor`, `bump:patch` (or `bump:premajor`, `bump:preminor`, `bump:prepatch`, `bump:prerelease`) to an open release PR to override its version; removing the label reverts to the inferred version.
 - **Commit footer:** Add `Release-As: 2.0.0` in a commit body to set an explicit next version.
-- **Stale PR protection:** If new user-facing commits land on the base branch before a release PR is merged, `gh bump release` refuses to tag an incomplete release and `gh bump pr` re-prepares it automatically.
 
 ## Version files
 
@@ -110,10 +125,11 @@ When `files` is omitted, `gh bump` auto-detects and updates these files at each 
 - **Dart / Helm:** `pubspec.yaml`, `Chart.yaml`
 - **Plain text:** `VERSION`, `VERSION.txt`, `version.txt`
 
-To update additional files alongside auto-detected manifests, use `extra_files` with a structured key path, a regex pattern, or inline comment annotations (`x-gh-bump-version` or `x-release-please-version`):
+Both `files` and `extra_files` support glob patterns (e.g. `"packages/*/package.json"`), structured key paths, regex patterns, and inline annotations (`x-gh-bump-version` or `x-release-please-version`):
 
 ```yaml
 extra_files:
+  - path: "packages/*/package.json"
   - path: manifest.json
     key: app.version
   - path: version.go
@@ -151,7 +167,7 @@ changelog:
       types: [revert]
 
 # Set `files: []` to disable auto-detection; use `extra_files` to add to it.
-# files: [package.json]
+# files: [package.json, "packages/*/package.json"]
 extra_files: []
 
 hooks:
@@ -173,18 +189,20 @@ pull_request:
 release:
   draft: false
   # latest: true          # override automatic multi-branch latest detection
+  # channel: next         # override automatic distribution channel
   discussion_category: ""
   skip_github_release: false
 
 # Branch-specific overrides (evaluated in order; supports glob patterns).
 branches:
   next:
-    prerelease: beta
+    prerelease: alpha
+    channel: next
   "release/*":
     prerelease: ""
 ```
 
-### Monorepos & version groups
+### Monorepos, dependencies & version groups
 
 Define `packages` keyed by repository-relative directory. Nested packages are automatically excluded from parent packages.
 
@@ -196,10 +214,12 @@ packages:
     tag_prefix: cli-v # default for non-root packages is "<name>@"
     paths: [shared]   # extra paths whose commits belong to this package
     exclude_paths: [packages/cli/testdata]
+    depends_on: [core] # bump cli (at least patch) and list the update when core releases
 
 groups:
   - name: sdk
-    mode: fixed # "fixed" bumps all members together; "linked" aligns changed members
+    mode: fixed       # "fixed" bumps all members together; "linked" aligns changed members
+    # tag_prefix: v   # optional on fixed groups: share one git tag & GitHub Release across members
     packages: ["packages/*"]
 ```
 
@@ -210,7 +230,7 @@ groups:
 - Releasing `v2.1.0` when `v2.0.0` is highest → `GH_BUMP_LATEST=true`, `GH_BUMP_CHANNEL=latest`
 - Releasing `v1.2.1` while `v2.0.0` exists → `GH_BUMP_LATEST=false`, `GH_BUMP_CHANNEL=latest-1`
 - Releasing `v1.0.1` while `v1.2.0` exists → `GH_BUMP_LATEST=false`, `GH_BUMP_CHANNEL=latest-1.0`
-- Releasing `v3.0.0-beta.0` → `GH_BUMP_LATEST=false`, `GH_BUMP_CHANNEL=beta`
+- Releasing `v3.0.0-beta.0` → `GH_BUMP_LATEST=false`, `GH_BUMP_CHANNEL=beta` (or your `branches.<pattern>.channel` override)
 
 ### Hook environment variables
 
@@ -232,27 +252,128 @@ Hooks run via `bash -e -o pipefail -c` (or `sh -e -c`) inside the package direct
 
 ## GitHub Action
 
-### Composite action (`brc-dd/gh-bump`)
+`brc-dd/gh-bump` is a composite GitHub Action. When pinned by tag, commit SHA, or [`gh actions-lock`](https://github.com/github/gh-actions-lock), it installs the matching `gh-bump` release binary automatically.
 
-Use the composite action in your own workflow when publishing needs repository secrets or OIDC trusted publishing (npm, PyPI, etc.):
+- **Inputs:** `command` (`auto` | `release` | `pr`, default `auto`), `args` (shared flags), `pr-args` (only `gh bump pr`), `release-args` (only `gh bump release`), `version`, `token`.
+- **Outputs:** `ready`, `released`, `releases` (JSON), `tag`, `version`, `channel`, `latest`, `release-id`, `pr-action`, `pr-number`, `pr-url`.
 
-- **Inputs:** `command` (`auto` | `release` | `pr`, default `auto`), `args`, `version`, `token`.
-- **Outputs:** `ready`, `released`, `releases` (JSON), `tag`, `version`, `channel`, `latest`, `pr-action`, `pr-number`, `pr-url`.
+### Workflow recipes
 
-### Reusable workflow
+#### CI gate, manual approval, and npm trusted publishing (pnpm)
 
-For repositories that don't need custom publishing secrets (or want a GitHub Environment approval gate before releasing):
+Gate publishing on your tests and a GitHub Environment approval rule, with OIDC (`id-token: write`) for npm trusted publishing and automatic dist-tags via `$GH_BUMP_CHANNEL`:
 
 ```yaml
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Optional bump override (patch, minor, major, prepatch, prerelease, or X.Y.Z)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
 jobs:
-  bump:
-    uses: brc-dd/gh-bump/.github/workflows/bump.yml@v0.1.3
-    with:
-      environment: release # optional approval environment
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile && pnpm test
+
+  plan:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        uses: brc-dd/gh-bump@v0.1.3
+        with:
+          command: release
+          release-args: --dry-run
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment: release # configure required reviewers in repository settings
+    concurrency:
+      group: gh-bump-release-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write # npm / JSR / PyPI trusted publishing
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: brc-dd/gh-bump@v0.1.3
+        with:
+          command: release
+
+  pr:
+    needs: [test, release]
+    if: always() && needs.test.result == 'success' && needs.release.result != 'cancelled'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gh-bump-pr-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: brc-dd/gh-bump@v0.1.3
+        with:
+          command: pr
+          pr-args: ${{ inputs.bump != '' && format('--bump {0}', inputs.bump) || '' }}
 ```
+
+For **Deno / JSR** publishing, swap the Node/pnpm steps for `denoland/setup-deno@v2` and set `hooks.post_tag: [deno publish]` in `.github/bump.yml` (with `id-token: write` on the `release` job).
+
+#### Draft releases & recovery after a failure
+
+- **Drafts & immutable releases:** Set `release.draft: true` in `.github/bump.yml` when a downstream job needs to upload release assets or build attestations before publishing (required when GitHub's Immutable Releases setting is enabled). Use the `release-id` output to upload assets directly to the draft and publish it via `gh api -X PATCH repos/$REPO/releases/$ID -f tag_name=$TAG -F draft=false`.
+- **Re-running after a hook failure:** `gh bump release` creates the tag and a draft release *before* running `post_tag` hooks, and publishes only after every hook succeeds. If a hook fails, fix the issue and re-run the workflow — `gh bump release` detects the unfinished draft, re-runs `post_tag` hooks, and finishes publishing cleanly.
+
+## Sponsors
+
+<p align="center">
+  <a href="https://cdn.jsdelivr.net/gh/brc-dd/static/sponsors.svg">
+    <img alt="brc-dd's sponsors" src="https://cdn.jsdelivr.net/gh/brc-dd/static/sponsors.svg" />
+  </a>
+</p>
 
 ## License
 
