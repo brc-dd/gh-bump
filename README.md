@@ -80,7 +80,7 @@ All commands accept `--config <file>` (default `.github/bump.yml` or `.github/bu
 | `gh bump version` | Print the next inferred version (`--current`, `--write`, `--bump`, `--prerelease`, `--format json`). |
 | `gh bump changelog` | Generate markdown release notes (`--write`, `--tag`, `--from`, `--all`, `--offline`, `--format json`). |
 | `gh bump pr` | Open, update, or close the release pull request (`--base`, `--bump`, `--prerelease`, `--dry-run`, `--format json`). |
-| `gh bump release` | Tag, run `post_tag` hooks, and publish ready releases (`--base`, `--skip-hooks`, `--dry-run`, `--format json`). |
+| `gh bump release` | Tag, wait for CI if configured, run `post_tag` hooks, and publish ready releases (`--base`, `--wait`, `--skip-wait`, `--skip-hooks`, `--dry-run`, `--format json`). |
 | `gh bump init` | Scaffold `.github/bump.yml` (with monorepo auto-detection) and `.github/workflows/bump.yml`. |
 
 ### Local examples
@@ -190,6 +190,7 @@ release:
   draft: false
   # latest: true          # override automatic multi-branch latest detection
   # channel: next         # override automatic distribution channel
+  # wait: [test.yaml]     # wait for these workflow files to succeed on the release commit (needs actions: read)
   discussion_category: ""
   skip_github_release: false
 
@@ -261,7 +262,7 @@ Hooks run via `bash -e -o pipefail -c` (or `sh -e -c`) inside the package direct
 
 #### CI gate, manual approval, and npm trusted publishing (pnpm)
 
-Gate publishing on your tests and a GitHub Environment approval rule, with OIDC (`id-token: write`) for npm trusted publishing and automatic dist-tags via `$GH_BUMP_CHANNEL`:
+Configure `release.wait: [test.yaml]` in `.github/bump.yml` so `plan` waits for your existing `Test` workflow on the release commit (without running tests twice) before requesting approval in the `release` environment. Keep caches disabled in the privileged `release` and `pr` jobs to avoid cache poisoning:
 
 ```yaml
 name: release
@@ -280,25 +281,15 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile && pnpm test
-
   plan:
-    needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read # required for release.wait
+      contents: read
     outputs:
       ready: ${{ steps.check.outputs.ready }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -314,11 +305,14 @@ jobs:
     needs: plan
     if: needs.plan.outputs.ready == 'true'
     runs-on: ubuntu-latest
-    environment: release # configure required reviewers in repository settings
+    environment:
+      name: npm # configure required reviewers in repository settings
+      url: https://www.npmjs.com/package/your-pkg/v/${{ needs.plan.outputs.version }}
     concurrency:
       group: gh-bump-release-${{ github.ref_name }}
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: write
       id-token: write # npm / JSR / PyPI trusted publishing
     steps:
@@ -326,18 +320,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/setup@v3
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          runtime: node@24
+          install: false
       - uses: brc-dd/gh-bump@v0.2.0
         with:
           command: release
 
   pr:
-    needs: [test, release]
-    if: always() && needs.test.result == 'success' && needs.release.result != 'cancelled'
+    needs: release
+    if: ${{ !cancelled() && needs.release.result != 'failure' }}
     runs-on: ubuntu-latest
     concurrency:
       group: gh-bump-pr-${{ github.ref_name }}
@@ -350,10 +343,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/setup@v3
         with:
-          node-version: 22
+          runtime: node@24
+          install: false
       - uses: brc-dd/gh-bump@v0.2.0
         with:
           command: pr
