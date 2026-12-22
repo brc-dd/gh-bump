@@ -1,6 +1,7 @@
 package changelog
 
 import (
+	"bytes"
 	"regexp"
 	"slices"
 	"strconv"
@@ -27,12 +28,13 @@ type Entry struct {
 
 // Release describes a single release to render into markdown.
 type Release struct {
-	Repo        github.Repo `json:"-"`
-	Version     string      `json:"version"`
-	Tag         string      `json:"tag"`
-	PreviousTag string      `json:"previous_tag,omitempty"`
-	Date        time.Time   `json:"date"`
-	Entries     []Entry     `json:"entries"`
+	Repo         github.Repo `json:"-"`
+	Version      string      `json:"version"`
+	Tag          string      `json:"tag"`
+	PreviousTag  string      `json:"previous_tag,omitempty"`
+	Date         time.Time   `json:"date"`
+	Entries      []Entry     `json:"entries"`
+	Dependencies []string    `json:"dependencies,omitempty"`
 }
 
 // Group maps commit types to a section heading.
@@ -103,6 +105,14 @@ func Render(rel Release, opts Options) string {
 			}
 		}
 		writeGroup(&b, g.Title, items)
+	}
+
+	if len(rel.Dependencies) > 0 {
+		items := make([]renderedItem, len(rel.Dependencies))
+		for i, dep := range rel.Dependencies {
+			items[i] = renderedItem{lines: []string{dep}}
+		}
+		writeGroup(&b, "Dependencies", items)
 	}
 
 	b.WriteByte('\n')
@@ -182,17 +192,39 @@ func renderCommitItem(repo github.Repo, e *Entry) renderedItem {
 }
 
 func renderBreakingItem(repo github.Repo, e *Entry, note string) renderedItem {
+	linked := map[string]bool{}
 	if note == e.Subject {
 		var b strings.Builder
 		if e.Scope != "" {
 			b.WriteString("**" + escapeInline(e.Scope+":") + "** ")
 		}
-		b.WriteString(renderSubject(repo, e.Subject, e.PR, nil))
+		b.WriteString(renderSubject(repo, e.Subject, e.PR, linked))
+		if e.SHA != "" {
+			b.WriteString(" (" + recordLink(shortSHA(e.SHA), repo.CommitURL(e.SHA), linked) + ")")
+		}
 		return renderedItem{lines: []string{b.String()}}
 	}
 
-	rewritten := autolinkMarkdown(repo, note, false, nil)
+	closed := closeOpenFences(note)
+	rewritten := autolinkMarkdown(repo, closed, false, true, linked)
 	lines := strings.Split(strings.Trim(rewritten, "\n"), "\n")
+
+	var suffix []string
+	if e.PR != 0 && !linked[strings.ToLower(repo.IssueURL(e.PR))] {
+		suffix = append(suffix, "("+recordLink("#"+strconv.Itoa(e.PR), repo.IssueURL(e.PR), linked)+")")
+	}
+	if e.SHA != "" && !linked[strings.ToLower(repo.CommitURL(e.SHA))] {
+		suffix = append(suffix, "("+recordLink(shortSHA(e.SHA), repo.CommitURL(e.SHA), linked)+")")
+	}
+	if len(suffix) > 0 {
+		refs := strings.Join(suffix, " ")
+		if len(lines) == 1 && !startsBlock(lines[0]) {
+			lines[0] += " " + refs
+		} else {
+			lines = append(lines, "", refs)
+		}
+	}
+
 	if e.Scope != "" {
 		scope := "**" + escapeInline(e.Scope+":") + "**"
 		if !startsBlock(lines[0]) {
@@ -209,7 +241,8 @@ func renderBreakingItem(repo github.Repo, e *Entry, note string) renderedItem {
 
 func renderSubject(repo github.Repo, subject string, pr int, linked map[string]bool) string {
 	single := strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(subject))
-	line := autolinkMarkdown(repo, single, true, linked)
+	single = escapeSubjectPrefix(single)
+	line := autolinkMarkdown(repo, single, true, false, linked)
 	if pr != 0 {
 		line += " (" + recordLink("#"+strconv.Itoa(pr), repo.IssueURL(pr), linked) + ")"
 	}
@@ -255,22 +288,109 @@ func escapeInline(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `_`, `\_`, "`", "\\`").Replace(s)
 }
 
+var (
+	orderedListRe   = regexp.MustCompile(`^\d{1,9}[.)](?:[ \t]|$)`)
+	thematicBreakRe = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$`)
+)
+
 func startsBlock(line string) bool {
-	trimmed := strings.TrimLeft(line, " \t")
+	if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+		return true
+	}
+	trimmed := strings.TrimLeft(line, " ")
 	for _, p := range []string{"#", ">", "- ", "* ", "+ ", "```", "~~~"} {
 		if strings.HasPrefix(trimmed, p) {
 			return true
 		}
 	}
-	return false
+	return orderedListRe.MatchString(trimmed) || thematicBreakRe.MatchString(trimmed)
 }
 
-// autolinkMarkdown rewrites GitHub issue references (#123, GH-123, owner/repo#123)
-// and @mentions inside markdown text nodes while skipping code blocks, code spans,
-// links, and images. When escapeHTML is true, raw HTML tags are escaped as text.
-func autolinkMarkdown(repo github.Repo, input string, escapeHTML bool, linked map[string]bool) string {
-	if input == "" {
-		return ""
+func escapeSubjectPrefix(s string) string {
+	if s == "" {
+		return s
+	}
+	switch {
+	case strings.HasPrefix(s, "#"),
+		strings.HasPrefix(s, ">"),
+		strings.HasPrefix(s, "```"),
+		strings.HasPrefix(s, "~~~"),
+		strings.HasPrefix(s, "- "), s == "-",
+		strings.HasPrefix(s, "+ "), s == "+",
+		strings.HasPrefix(s, "* "), s == "*",
+		strings.HasPrefix(s, "[ ] "), s == "[ ]",
+		strings.HasPrefix(s, "[x] "), s == "[x]",
+		strings.HasPrefix(s, "[X] "), s == "[X]",
+		thematicBreakRe.MatchString(s):
+		return `\` + s
+	}
+	if orderedListRe.MatchString(s) {
+		idx := strings.IndexAny(s, ".)")
+		return s[:idx] + `\` + s[idx:]
+	}
+	// Prevent a leading HTML tag or comment from turning the whole line into an HTMLBlock.
+	if len(s) >= 2 && s[0] == '<' && !strings.HasPrefix(s, "<http://") && !strings.HasPrefix(s, "<https://") {
+		c := s[1]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!' {
+			if closeIdx := strings.IndexByte(s, '>'); closeIdx > 0 {
+				return `\` + s[:closeIdx] + `\>` + s[closeIdx+1:]
+			}
+			return `\` + s
+		}
+	}
+	return s
+}
+
+func closeOpenFences(s string) string {
+	var (
+		fenceChar byte
+		fenceLen  int
+	)
+	for line := range strings.SplitSeq(s, "\n") {
+		spaces := 0
+		for spaces < len(line) && line[spaces] == ' ' {
+			spaces++
+		}
+		if spaces > 3 || (spaces < len(line) && line[spaces] == '\t') {
+			continue
+		}
+		trimmed := line[spaces:]
+		if fenceLen > 0 {
+			n := 0
+			for n < len(trimmed) && trimmed[n] == fenceChar {
+				n++
+			}
+			if n >= fenceLen && strings.Trim(trimmed[n:], " \t") == "" {
+				fenceChar, fenceLen = 0, 0
+			}
+			continue
+		}
+		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			ch := trimmed[0]
+			n := 0
+			for n < len(trimmed) && trimmed[n] == ch {
+				n++
+			}
+			if n >= 3 && (ch != '`' || strings.IndexByte(trimmed[n:], '`') < 0) {
+				fenceChar, fenceLen = ch, n
+			}
+		}
+	}
+	if fenceLen == 0 {
+		return s
+	}
+	return strings.TrimRight(s, "\n") + "\n" + strings.Repeat(string(fenceChar), fenceLen)
+}
+
+const maxMarkdownBytes = 64 * 1024
+
+// autolinkMarkdown rewrites GitHub issue references (#123, GH-123, owner/repo#123),
+// GitHub URLs, and @mentions inside markdown text nodes while skipping code blocks,
+// code spans, links, and images. When escapeHTML is true, raw HTML is escaped as text.
+// When unwrap is true, soft line breaks inside paragraphs (outside blockquotes) are folded.
+func autolinkMarkdown(repo github.Repo, input string, escapeHTML, unwrap bool, linked map[string]bool) string {
+	if input == "" || len(input) > maxMarkdownBytes {
+		return input
 	}
 	src := []byte(input)
 	doc := mdParser.Parse(text.NewReader(src))
@@ -278,39 +398,100 @@ func autolinkMarkdown(repo github.Repo, input string, escapeHTML bool, linked ma
 	type spanEdit struct {
 		start, end int
 		replace    string
+		isLink     bool
 	}
-	var edits []spanEdit
+	var (
+		edits           []spanEdit
+		cursor          int
+		blockquoteDepth int
+	)
 
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if _, ok := n.(*ast.Blockquote); ok {
+			if entering {
+				blockquoteDepth++
+			} else {
+				blockquoteDepth--
+			}
+			return ast.WalkContinue, nil
+		}
 		if !entering {
 			return ast.WalkContinue, nil
 		}
 		switch v := n.(type) {
-		case *ast.CodeSpan, *ast.CodeBlock, *ast.FencedCodeBlock, *ast.Image:
+		case *ast.CodeSpan, *ast.CodeBlock, *ast.FencedCodeBlock:
+			advanceCursor(n, src, &cursor)
+			return ast.WalkSkipChildren, nil
+		case *ast.Image:
+			advanceCursor(n, src, &cursor)
 			return ast.WalkSkipChildren, nil
 		case *ast.Link:
 			if linked != nil {
 				linked[strings.ToLower(string(v.Destination))] = true
 			}
+			advanceCursor(n, src, &cursor)
 			return ast.WalkSkipChildren, nil
 		case *ast.AutoLink:
+			rawURL := string(v.URL(src))
 			if linked != nil {
-				linked[strings.ToLower(string(v.URL(src)))] = true
+				linked[strings.ToLower(rawURL)] = true
+			}
+			labelBytes := v.Label(src)
+			if v.AutoLinkType == ast.AutoLinkURL && len(labelBytes) > 0 {
+				if idx := bytes.Index(src[cursor:], labelBytes); idx >= 0 {
+					start := cursor + idx
+					end := start + len(labelBytes)
+					if start > 0 && end < len(src) && src[start-1] == '<' && src[end] == '>' {
+						start--
+						end++
+					}
+					cursor = end
+					if short, ok := shortenGitHubURL(repo, rawURL); ok {
+						edits = append(edits, spanEdit{
+							start:   start,
+							end:     end,
+							replace: "[" + short + "](" + rawURL + ")",
+							isLink:  true,
+						})
+					}
+				}
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.HTMLBlock:
+			advanceCursor(n, src, &cursor)
+			if escapeHTML {
+				lines := v.Lines()
+				for i := range lines.Len() {
+					seg := lines.At(i)
+					raw := string(seg.Value(src))
+					escaped := strings.NewReplacer("<", `\<`, ">", `\>`).Replace(raw)
+					edits = append(edits, spanEdit{start: seg.Start, end: seg.Stop, replace: escaped})
+				}
+				if v.HasClosure() {
+					seg := v.ClosureLine
+					raw := string(seg.Value(src))
+					escaped := strings.NewReplacer("<", `\<`, ">", `\>`).Replace(raw)
+					edits = append(edits, spanEdit{start: seg.Start, end: seg.Stop, replace: escaped})
+				}
 			}
 			return ast.WalkSkipChildren, nil
 		case *ast.RawHTML:
+			advanceCursor(n, src, &cursor)
 			if escapeHTML {
 				segs := v.Segments
 				for i := range segs.Len() {
 					seg := segs.At(i)
 					raw := string(seg.Value(src))
 					escaped := strings.NewReplacer("<", `\<`, ">", `\>`).Replace(raw)
-					edits = append(edits, spanEdit{seg.Start, seg.Stop, escaped})
+					edits = append(edits, spanEdit{start: seg.Start, end: seg.Stop, replace: escaped})
 				}
 			}
 			return ast.WalkSkipChildren, nil
 		case *ast.Text:
 			seg := v.Segment
+			if seg.Stop > cursor {
+				cursor = seg.Stop
+			}
 			chunk := string(seg.Value(src))
 			for _, m := range findAutolinks(repo, chunk) {
 				if linked != nil {
@@ -320,7 +501,23 @@ func autolinkMarkdown(repo github.Repo, input string, escapeHTML bool, linked ma
 					start:   seg.Start + m.start,
 					end:     seg.Start + m.end,
 					replace: "[" + m.label + "](" + m.url + ")",
+					isLink:  true,
 				})
+			}
+			if unwrap && blockquoteDepth == 0 && v.SoftLineBreak() && !v.HardLineBreak() {
+				if _, inPara := v.Parent().(*ast.Paragraph); inPara {
+					end := seg.Stop
+					for end < len(src) && (src[end] == ' ' || src[end] == '\t') {
+						end++
+					}
+					if end < len(src) && src[end] == '\n' {
+						end++
+						for end < len(src) && (src[end] == ' ' || src[end] == '\t') {
+							end++
+						}
+						edits = append(edits, spanEdit{start: seg.Stop, end: end, replace: " "})
+					}
+				}
 			}
 		}
 		return ast.WalkContinue, nil
@@ -337,12 +534,150 @@ func autolinkMarkdown(repo github.Repo, input string, escapeHTML bool, linked ma
 		if e.start < pos {
 			continue
 		}
-		b.Write(src[pos:e.start])
+		if e.isLink && e.start > pos && src[e.start-1] == '!' && !isEscaped(src, e.start-1) {
+			b.Write(src[pos : e.start-1])
+			b.WriteString(`\!`)
+		} else {
+			b.Write(src[pos:e.start])
+		}
 		b.WriteString(e.replace)
 		pos = e.end
 	}
 	b.Write(src[pos:])
 	return b.String()
+}
+
+func advanceCursor(n ast.Node, src []byte, cursor *int) {
+	bump := func(pos int) {
+		if pos > *cursor {
+			*cursor = pos
+		}
+	}
+	switch v := n.(type) {
+	case *ast.CodeBlock, *ast.FencedCodeBlock:
+		lines := v.Lines()
+		if lines.Len() > 0 {
+			bump(lines.At(lines.Len() - 1).Stop)
+		}
+	case *ast.HTMLBlock:
+		lines := v.Lines()
+		if lines.Len() > 0 {
+			bump(lines.At(lines.Len() - 1).Stop)
+		}
+		if v.HasClosure() {
+			bump(v.ClosureLine.Stop)
+		}
+	case *ast.RawHTML:
+		if v.Segments.Len() > 0 {
+			bump(v.Segments.At(v.Segments.Len() - 1).Stop)
+		}
+	case *ast.CodeSpan, *ast.Link, *ast.Image:
+		_ = ast.Walk(n, func(child ast.Node, entering bool) (ast.WalkStatus, error) {
+			if entering {
+				if t, ok := child.(*ast.Text); ok {
+					bump(t.Segment.Stop)
+				}
+			}
+			return ast.WalkContinue, nil
+		})
+		var dest []byte
+		switch v := v.(type) {
+		case *ast.Link:
+			dest = v.Destination
+		case *ast.Image:
+			dest = v.Destination
+		}
+		if len(dest) > 0 {
+			if idx := bytes.Index(src[*cursor:], dest); idx >= 0 {
+				bump(*cursor + idx + len(dest))
+			}
+		}
+	}
+}
+
+func isEscaped(src []byte, idx int) bool {
+	bs := 0
+	for i := idx - 1; i >= 0 && src[i] == '\\'; i-- {
+		bs++
+	}
+	return bs%2 == 1
+}
+
+func shortenGitHubURL(repo github.Repo, raw string) (string, bool) {
+	rest := raw
+	switch {
+	case strings.HasPrefix(rest, "https://"):
+		rest = rest[len("https://"):]
+	case strings.HasPrefix(rest, "http://"):
+		rest = rest[len("http://"):]
+	default:
+		return "", false
+	}
+	wantHost := repo.Host
+	if wantHost == "" {
+		wantHost = "github.com"
+	}
+	host, pathPart, ok := strings.Cut(rest, "/")
+	if !ok || !strings.EqualFold(host, wantHost) {
+		return "", false
+	}
+	pathPart, frag, _ := strings.Cut(pathPart, "#")
+	pathPart, _, _ = strings.Cut(pathPart, "?")
+	parts := strings.Split(pathPart, "/")
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	slug := parts[0] + "/" + parts[1]
+	sameRepo := strings.EqualFold(slug, repo.NameWithOwner())
+
+	switch parts[2] {
+	case "issues", "pull":
+		n, err := strconv.Atoi(parts[3])
+		if err != nil || n <= 0 {
+			return "", false
+		}
+		label := "#" + parts[3]
+		if !sameRepo {
+			label = slug + label
+		}
+		if strings.HasPrefix(frag, "issuecomment-") ||
+			strings.HasPrefix(frag, "discussion_r") ||
+			strings.HasPrefix(frag, "pullrequestreview-") {
+			label += " (comment)"
+		}
+		return label, true
+
+	case "commit":
+		sha := parts[3]
+		if len(sha) < 7 || len(sha) > 64 || !isHexString(sha) {
+			return "", false
+		}
+		if sameRepo {
+			return shortSHA(sha), true
+		}
+		return slug + "@" + shortSHA(sha), true
+
+	case "compare":
+		spec := parts[3]
+		if !strings.Contains(spec, "...") || spec == "..." {
+			return "", false
+		}
+		if sameRepo {
+			return spec, true
+		}
+		return slug + "@" + spec, true
+	}
+	return "", false
+}
+
+func isHexString(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 type autolinkMatch struct {

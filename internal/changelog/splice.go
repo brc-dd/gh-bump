@@ -32,6 +32,25 @@ type placed struct {
 	version  string
 	markdown string
 	depth    int
+	incoming bool
+}
+
+// FilterExistingPrereleases drops earlier pre-release sections from sections if
+// they already exist in existing, preserving manual edits to published pre-releases.
+func FilterExistingPrereleases(existing string, sections []Section) []Section {
+	if len(sections) <= 1 || existing == "" {
+		return sections
+	}
+	out := make([]Section, 0, len(sections))
+	for i, sec := range sections {
+		if i < len(sections)-1 {
+			if _, found := Find(existing, sec.Version); found {
+				continue
+			}
+		}
+		out = append(out, sec)
+	}
+	return out
 }
 
 // Splice inserts or replaces sections in an existing changelog, ordered newest
@@ -43,7 +62,7 @@ func Splice(existing string, sections []Section) string {
 		replaced[canonicalVersion(s.Version)] = true
 	}
 
-	all := toPlaced(sections)
+	all := toPlaced(sections, true)
 	for _, s := range older {
 		if replaced[s.version] {
 			delete(replaced, s.version)
@@ -51,7 +70,7 @@ func Splice(existing string, sections []Section) string {
 		}
 		all = append(all, s)
 	}
-	return strings.Join(append([]string{head}, arrange(all)...), "\n\n") + "\n"
+	return strings.Join(append([]string{head}, arrange(all, nil)...), "\n\n") + "\n"
 }
 
 // Assemble formats sections newest first without a file header.
@@ -59,7 +78,7 @@ func Assemble(sections []Section) string {
 	if len(sections) == 0 {
 		return ""
 	}
-	return strings.Join(arrange(toPlaced(sections)), "\n\n") + "\n"
+	return strings.Join(arrange(toPlaced(sections, true), nil), "\n\n") + "\n"
 }
 
 // Find returns the raw section for version from a changelog file.
@@ -125,7 +144,11 @@ func Remove(content, ver string) string {
 	if len(kept) == len(sections) {
 		return content
 	}
-	return strings.Join(append([]string{head}, arrange(kept)...), "\n\n") + "\n"
+	var touched map[version.Version]bool
+	if v, err := parseVer(want); err == nil && !v.IsPrerelease() {
+		touched = map[version.Version]bool{v.Core(): true}
+	}
+	return strings.Join(append([]string{head}, arrange(kept, touched)...), "\n\n") + "\n"
 }
 
 // SplitHeading splits the first heading line of a section from its body.
@@ -134,23 +157,35 @@ func SplitHeading(section string) (heading, body string) {
 	return strings.TrimRight(heading, " \t\r"), strings.Trim(body, "\n")
 }
 
-func toPlaced(sections []Section) []placed {
+func toPlaced(sections []Section, incoming bool) []placed {
 	out := make([]placed, len(sections))
 	for i, s := range sections {
-		out[i] = placed{version: canonicalVersion(s.Version), markdown: strings.TrimRight(s.Markdown, " \t\r\n"), depth: 2}
+		out[i] = placed{
+			version:  canonicalVersion(s.Version),
+			markdown: strings.TrimRight(s.Markdown, " \t\r\n"),
+			depth:    2,
+			incoming: incoming,
+		}
 	}
 	return out
 }
 
-func arrange(all []placed) []string {
+func arrange(all []placed, touchedStable map[version.Version]bool) []string {
 	vers := make([]version.Version, len(all))
 	valid := make([]bool, len(all))
 	stable := make(map[version.Version]bool)
+	changedStable := make(map[version.Version]bool, len(touchedStable))
+	for k, v := range touchedStable {
+		changedStable[k] = v
+	}
 	for i, s := range all {
 		v, err := parseVer(s.version)
 		vers[i], valid[i] = v, err == nil
 		if valid[i] && !v.IsPrerelease() {
 			stable[v.Core()] = true
+			if s.incoming {
+				changedStable[v.Core()] = true
+			}
 		}
 	}
 
@@ -174,7 +209,7 @@ func arrange(all []placed) []string {
 	out := make([]string, 0, len(all))
 	for _, i := range order {
 		s := all[i]
-		if valid[i] && vers[i].IsPrerelease() {
+		if valid[i] && vers[i].IsPrerelease() && (s.incoming || changedStable[vers[i].Core()]) {
 			target := 2
 			if stable[vers[i].Core()] {
 				target = 3

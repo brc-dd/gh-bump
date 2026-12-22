@@ -77,7 +77,7 @@ func TestRender(t *testing.T) {
 		"",
 		"### ⚠ BREAKING CHANGES",
 		"",
-		"- **cli:** drop old flag",
+		"- **cli:** drop old flag ([#12](https://github.com/acme/app/issues/12)) ([aaaaaaa](https://github.com/acme/app/commit/aaaaaaa111111111111111111111111111111111))",
 		"",
 		"### Features",
 		"",
@@ -137,4 +137,113 @@ func TestSpliceAndExtract(t *testing.T) {
 	if again != doc {
 		t.Errorf("re-splice not idempotent:\n--- got ---\n%s\n--- want ---\n%s", again, doc)
 	}
+}
+
+func TestRenderEdgeCases(t *testing.T) {
+	repo := github.Repo{Owner: "acme", Name: "app"}
+	date := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+
+	// Unlisted breaking commit keeps PR + commit links, unwraps soft line breaks,
+	// closes unclosed fences, shortens GitHub URLs, and handles scoped ordered lists.
+	cUnlisted, _ := commit.Parse("chore!: drop node 18 (#789)\n\nBREAKING CHANGE: Drop Node 18\nand require Node 20.\nSee https://github.com/acme/app/issues/4 and https://github.com/other/repo/pull/9#issuecomment-123 and https://github.com/acme/app/commit/abcdef1234567890.")
+	cList, _ := commit.Parse("refactor(api)!: change steps\n\nBREAKING CHANGE: 2. second step\n3. third step\n\n```js\nfoo()")
+	cSubject, _ := commit.Parse("fix: <div><!-- hi --> #1 Wow!#12")
+	cHeading, _ := commit.Parse("fix: # not a heading")
+	cTask, _ := commit.Parse("fix: [ ] not a task")
+	cOrdered, _ := commit.Parse("fix: 1. not a list")
+	cCodeURL, _ := commit.Parse("fix: keep `https://github.com/acme/app/issues/4` and [fix for #99](https://example.com) and #0 and foo#123, shorten https://github.com/acme/app/issues/4")
+
+	rel := changelog.Release{
+		Repo: repo, Version: "3.0.0", Tag: "v3.0.0", Date: date,
+		Entries: []changelog.Entry{
+			{Commit: cUnlisted, SHA: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{Commit: cList, SHA: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			{Commit: cSubject, SHA: "3333333ccccccccccccccccccccccccccccccccc"},
+			{Commit: cHeading, SHA: "4444444ddddddddddddddddddddddddddddddddd"},
+			{Commit: cTask, SHA: "5555555eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+			{Commit: cOrdered, SHA: "6666666fffffffffffffffffffffffffffffffff"},
+			{Commit: cCodeURL, SHA: "7777777000000000000000000000000000000000"},
+		},
+		Dependencies: []string{"Updated dependency **core** to 2.0.0"},
+	}
+
+	got := changelog.Render(rel, changelog.DefaultOptions())
+	checks := []string{
+		"Drop Node 18 and require Node 20.",
+		"[#4](https://github.com/acme/app/issues/4)",
+		"[other/repo#9 (comment)](https://github.com/other/repo/pull/9#issuecomment-123)",
+		"[abcdef1](https://github.com/acme/app/commit/abcdef1234567890)",
+		"([#789](https://github.com/acme/app/issues/789)) ([1111111](https://github.com/acme/app/commit/1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa))",
+		"- **api:**\n\n  2. second step\n  3. third step\n\n  ```js\n  foo()\n  ```",
+		`\<div\>\<!-- hi --\>`,
+		`Wow\![#12](https://github.com/acme/app/issues/12)`,
+		`- \# not a heading`,
+		`- \[ ] not a task`,
+		`- 1\. not a list`,
+		"keep `https://github.com/acme/app/issues/4` and [fix for #99](https://example.com) and #0 and foo#123, shorten [#4](https://github.com/acme/app/issues/4)",
+		"### Dependencies\n\n- Updated dependency **core** to 2.0.0",
+	}
+	for _, want := range checks {
+		if !strings.Contains(got, want) {
+			t.Errorf("Render missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestSplicePreservesOldPreReleaseHeadingsAndEdits(t *testing.T) {
+	// Historical changelog with # 1.0.0-rc.45 + ### Bug Fixes must not be rewritten.
+	existing := strings.Join([]string{
+		"# Changelog",
+		"",
+		"## 1.0.0 (2025-01-01)",
+		"",
+		"### Features",
+		"",
+		"- launch",
+		"",
+		"# 1.0.0-rc.45 (2024-12-20)",
+		"",
+		"### Bug Fixes",
+		"",
+		"- hand-edited rc note",
+		"",
+	}, "\n")
+
+	next := changelog.Section{
+		Version:  "1.1.0",
+		Markdown: "## 1.1.0 (2026-01-01)\n\n### Features\n\n- new stuff\n",
+	}
+	out := changelog.Splice(existing, []changelog.Section{next})
+	if !strings.Contains(out, "# 1.0.0-rc.45 (2024-12-20)\n\n### Bug Fixes\n\n- hand-edited rc note") {
+		t.Errorf("historical pre-release headings were modified:\n%s", out)
+	}
+
+	// FilterExistingPrereleases keeps manual edits to published pre-releases.
+	withRC := "## 2.0.0-alpha.1 (2026-01-01)\n\n- manual note\n"
+	filtered := changelog.FilterExistingPrereleases(withRC, []changelog.Section{
+		{Version: "2.0.0-alpha.1", Markdown: "## 2.0.0-alpha.1 (2026-01-01)\n\n- generated\n"},
+		{Version: "2.0.0", Markdown: "## 2.0.0 (2026-02-01)\n\n- stable\n"},
+	})
+	if len(filtered) != 1 || filtered[0].Version != "2.0.0" {
+		t.Fatalf("FilterExistingPrereleases = %+v, want only 2.0.0", filtered)
+	}
+}
+
+func FuzzRenderAndSplice(f *testing.F) {
+	f.Add("feat(cli)!: <div>Wow!#12\n\nBREAKING CHANGE: line 1\nline 2\n```go\nx")
+	f.Add("fix: https://github.com/acme/app/issues/4 #1 @alice")
+	f.Fuzz(func(_ *testing.T, msg string) {
+		c, ok := commit.Parse(msg)
+		if !ok {
+			return
+		}
+		md := changelog.Render(changelog.Release{
+			Repo:    github.Repo{Owner: "acme", Name: "app"},
+			Version: "1.0.0",
+			Tag:     "v1.0.0",
+			Date:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Entries: []changelog.Entry{{Commit: c, SHA: "1234567890abcdef1234567890abcdef12345678"}},
+		}, changelog.DefaultOptions())
+		changelog.Splice("", []changelog.Section{{Version: "1.0.0", Markdown: md}})
+	})
 }
