@@ -55,7 +55,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: brc-dd/gh-bump@v0.1.2
+      - uses: brc-dd/gh-bump@v0.1.3
 ```
 
 > **Tip:** Pull requests created with the default `GITHUB_TOKEN` do not trigger other CI workflows. Pass a GitHub App token or PAT via `token:` if you want checks to run on release PRs.
@@ -246,7 +246,7 @@ For repositories that don't need custom publishing secrets (or want a GitHub Env
 ```yaml
 jobs:
   bump:
-    uses: brc-dd/gh-bump/.github/workflows/bump.yml@v0.1.2
+    uses: brc-dd/gh-bump/.github/workflows/bump.yml@v0.1.3
     with:
       environment: release # optional approval environment
     permissions:
