@@ -1,0 +1,116 @@
+name: gh-bump
+description: Automate versioning, changelogs, release pull requests, and GitHub releases for any ecosystem.
+author: brc-dd
+branding:
+  icon: tag
+  color: blue
+
+inputs:
+  command:
+    description: >-
+      Command to run: "release" tags and publishes ready releases, "pr" opens or updates the release pull request,
+      and "auto" runs release then pr.
+    default: auto
+  args:
+    description: Extra CLI arguments passed to "gh bump pr" and "gh bump release" (e.g. "--package core").
+    default: ""
+  version:
+    description: >-
+      Version of gh-bump to install (e.g. v1.2.3). Defaults to the ref this action is invoked with when pinned to a
+      release tag or major tag, or the latest release otherwise.
+    default: ""
+  token:
+    description: >-
+      GitHub token for API calls. Use a GitHub App token or PAT if CI workflows should trigger on release PRs.
+    default: ${{ github.token }}
+
+outputs:
+  ready:
+    description: '"true" when a release is ready (set by "release" with "--dry-run").'
+    value: ${{ steps.run.outputs.ready }}
+  released:
+    description: '"true" when at least one release was created.'
+    value: ${{ steps.run.outputs.released }}
+  releases:
+    description: JSON array of releases made or ready.
+    value: ${{ steps.run.outputs.releases }}
+  tag:
+    description: Tag of the first release made.
+    value: ${{ steps.run.outputs.tag }}
+  version:
+    description: Version of the first release made.
+    value: ${{ steps.run.outputs.version }}
+  channel:
+    description: Distribution channel of the first release (e.g. latest, latest-1, rc).
+    value: ${{ steps.run.outputs.channel }}
+  latest:
+    description: '"true" when the first release is the newest stable release of its package.'
+    value: ${{ steps.run.outputs.latest }}
+  pr-action:
+    description: Release PR action (created, updated, unchanged, closed, none, pending, stale).
+    value: ${{ steps.run.outputs.action }}
+  pr-number:
+    description: Release pull request number.
+    value: ${{ steps.run.outputs.pr_number }}
+  pr-url:
+    description: Release pull request URL.
+    value: ${{ steps.run.outputs.pr_url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install gh-bump
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        EXTENSION: ${{ github.action_repository }}
+        VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        if gh bump --version >/dev/null 2>&1; then
+          exit 0
+        fi
+        if [ -z "$ACTION_REF" ]; then
+          case "$GITHUB_ACTION_PATH" in
+            */_actions/*/*/*) ACTION_REF="${GITHUB_ACTION_PATH#*/_actions/*/*/}" ;;
+          esac
+        fi
+        if [ -z "$VERSION" ] && [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          VERSION="$ACTION_REF"
+        elif [ -z "$VERSION" ] && [[ "$ACTION_REF" =~ ^v[0-9]+$ ]]; then
+          VERSION="$(gh release list --repo "${EXTENSION:-brc-dd/gh-bump}" --exclude-drafts --exclude-pre-releases \
+            --limit 100 --json tagName --jq "[.[].tagName | select(startswith(\"$ACTION_REF.\"))][0] // \"\"" || true)"
+        fi
+        if [ -n "$VERSION" ]; then
+          gh extension install "${EXTENSION:-brc-dd/gh-bump}" --pin "$VERSION"
+        else
+          gh extension install "${EXTENSION:-brc-dd/gh-bump}"
+        fi
+
+    - name: Run gh-bump
+      id: run
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMMAND: ${{ inputs.command }}
+        ARGS: ${{ inputs.args }}
+      run: |
+        set -o noglob
+        case "$COMMAND" in
+          release)
+            gh bump release $ARGS
+            ;;
+          pr)
+            gh bump pr $ARGS
+            ;;
+          auto)
+            status=0
+            gh bump release $ARGS || status=$?
+            gh bump pr $ARGS || status=$?
+            exit "$status"
+            ;;
+          *)
+            echo "::error::Unknown command \"$COMMAND\": use auto, release, or pr."
+            exit 2
+            ;;
+        esac

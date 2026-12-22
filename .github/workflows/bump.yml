@@ -1,0 +1,106 @@
+name: bump
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Optional GitHub Environment (with approval gates) for the release job.
+        type: string
+        default: ""
+      version:
+        description: Pin gh-bump extension version (default: latest release).
+        type: string
+        default: ""
+      branch:
+        description: Configured pull_request.branch prefix (default: gh-bump/release).
+        type: string
+        default: gh-bump/release
+      runs-on:
+        description: Runner label for jobs.
+        type: string
+        default: ubuntu-latest
+    secrets:
+      token:
+        description: Optional GitHub App token or PAT so CI runs on release PRs.
+        required: false
+    outputs:
+      released:
+        description: '"true" when at least one release was created.'
+        value: ${{ jobs.release.outputs.released }}
+      releases:
+        description: JSON array of created releases.
+        value: ${{ jobs.release.outputs.releases }}
+      pr-number:
+        description: Release pull request number.
+        value: ${{ jobs.pr.outputs.pr-number }}
+
+env:
+  GH_TOKEN: ${{ secrets.token || github.token }}
+  GH_BUMP_VERSION_PIN: ${{ inputs.version }}
+
+jobs:
+  plan:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gh-bump
+        run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}
+      - id: plan
+        run: gh bump release --dry-run
+
+  release:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.ready == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: gh-bump-release-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+      releases: ${{ steps.release.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gh-bump
+        run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}
+      - id: release
+        run: gh bump release
+
+  pr:
+    needs: [plan, release]
+    if: >-
+      ${{ !cancelled() && needs.release.result != 'cancelled' &&
+      (github.event_name != 'pull_request' ||
+        (startsWith(github.head_ref, format('{0}/', inputs.branch)) &&
+          github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: ${{ inputs.runs-on }}
+    concurrency:
+      group: gh-bump-pr-${{ github.event.pull_request.base.ref || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr-number: ${{ steps.pr.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
+      - name: Install gh-bump
+        run: gh extension install brc-dd/gh-bump ${GH_BUMP_VERSION_PIN:+--pin "$GH_BUMP_VERSION_PIN"}
+      - id: pr
+        run: gh bump pr
