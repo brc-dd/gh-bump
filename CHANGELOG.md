@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0](https://github.com/brc-dd/gh-bump/compare/v0.2.0...v0.3.0) (2026-12-22)
+
+### Features
+
+- **release:** wait for configured workflows and emit dry-run outputs ([558b21d](https://github.com/brc-dd/gh-bump/commit/558b21d378b34a32d0739aeae4b61c1998f1cfab93a45ffc7ea7e133bfdbaebf))
+
 ## [0.2.0](https://github.com/brc-dd/gh-bump/compare/v0.1.3...v0.2.0) (2026-12-22)
 
 ### Features
