@@ -56,23 +56,55 @@ jobs:
         with:
           ref: ${{ needs.bump.outputs.tag || github.ref_name }}
           persist-credentials: false
-      - uses: cli/gh-extension-precompile@v2.2.0
+      - uses: actions/setup-go@v7.1.0
         with:
-          release_tag: ${{ needs.bump.outputs.tag || github.ref_name }}
-          draft_release: true
-          generate_attestations: true
-          go_version_file: go.mod
-          go_build_options: -ldflags=-s -w -X github.com/brc-dd/gh-bump/internal/cli.Version=${{ needs.bump.outputs.tag || github.ref_name }}
-      - name: Publish release
+          go-version-file: go.mod
+          cache: false
+      - name: Build release binaries
+        env:
+          TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist
+          platforms=(
+            darwin-amd64 darwin-arm64
+            freebsd-386 freebsd-amd64 freebsd-arm64
+            linux-386 linux-amd64 linux-arm linux-arm64
+            windows-386 windows-amd64 windows-arm64
+          )
+          for p in "${platforms[@]}"; do
+            goos="${p%-*}"
+            goarch="${p#*-}"
+            ext=""
+            if [ "$goos" = "windows" ]; then ext=".exe"; fi
+            GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w -X github.com/brc-dd/gh-bump/internal/cli.Version=${TAG}" \
+              -o "dist/${p}${ext}" .
+          done
+      - uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Upload binaries and publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
           LATEST: ${{ needs.bump.outputs.latest }}
         run: |
-          if [ "$LATEST" = "true" ]; then
-            gh release edit "$TAG" --draft=false --latest=true
-          elif [ "$LATEST" = "false" ]; then
-            gh release edit "$TAG" --draft=false --latest=false
-          else
-            gh release edit "$TAG" --draft=false
+          release_id="$(gh api "repos/${REPO}/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft)][0].id // empty")"
+          if [ -z "$release_id" ]; then
+            echo "::error::Draft release for ${TAG} not found"
+            exit 1
           fi
+          for f in dist/*; do
+            name="$(basename "$f")"
+            gh api -X POST \
+              "https://uploads.github.com/repos/${REPO}/releases/${release_id}/assets?name=${name}" \
+              -H "Content-Type: application/octet-stream" \
+              --input "$f" >/dev/null
+          done
+          args=(-X PATCH "repos/${REPO}/releases/${release_id}" -F draft=false)
+          if [ "$LATEST" = "true" ] || [ "$LATEST" = "false" ]; then
+            args+=(-f "make_latest=${LATEST}")
+          fi
+          gh api "${args[@]}" --jq .html_url
