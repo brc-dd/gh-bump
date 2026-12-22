@@ -86,3 +86,38 @@ func TestParseRevertsAndReapplies(t *testing.T) {
 		t.Fatalf("unexpected reapply Reverts: %+v", c.Reverts)
 	}
 }
+
+func TestParseBodyEdgeCases(t *testing.T) {
+	// 4-space indented code sample containing ``` must not swallow a following BREAKING-CHANGE footer.
+	msg := "feat!: replace config\n\nBREAKING CHANGE: indented example:\n\n    ```yaml\n    mode: strict\n\nReviewed-by: Jane Doe\nBREAKING-CHANGE: binary renamed"
+	c, ok := commit.Parse(msg)
+	if !ok {
+		t.Fatal("expected parse")
+	}
+	if len(c.Breaking) != 2 || c.Breaking[1] != "binary renamed" {
+		t.Fatalf("Breaking = %#v, want 2 notes with second 'binary renamed'", c.Breaking)
+	}
+
+	// Closing reference on the same line after a multi-line HTML comment ends.
+	msg = "fix: edge\n\n<!--\nFixes #9 -->, Fixes #10"
+	c, ok = commit.Parse(msg)
+	if !ok {
+		t.Fatal("expected parse")
+	}
+	if !slices.Equal(c.References, []commit.Reference{{Number: 10}}) {
+		t.Errorf("References = %+v, want [#10]", c.References)
+	}
+}
+
+func FuzzParseCommit(f *testing.F) {
+	for _, seed := range []string{
+		"feat(api)!: drop v1 (#42)\n\nBREAKING CHANGE: gone\nCloses #1",
+		"Revert \"feat: x\"\n\nThis reverts commit 1234567.",
+		"fix: <!-- a\nb --> Closes #2\n```sh\nBREAKING CHANGE: no\n```",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(_ *testing.T, s string) {
+		commit.Parse(s)
+	})
+}

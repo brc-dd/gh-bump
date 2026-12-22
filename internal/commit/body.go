@@ -19,7 +19,7 @@ type parsedBody struct {
 // parseBody extracts breaking notes, Release-As overrides, closing references,
 // and mentions while ignoring fenced code blocks and HTML comments.
 func parseBody(lines []string) parsedBody {
-	hidden := maskLines(lines)
+	visibleLines, hidden := maskLines(lines)
 
 	var (
 		notes   [][]string
@@ -30,7 +30,7 @@ func parseBody(lines []string) parsedBody {
 
 	for i, line := range lines {
 		if !hidden[i] {
-			clean := stripHTMLComments(line)
+			clean := visibleLines[i]
 			visible.WriteString(clean)
 			visible.WriteByte('\n')
 
@@ -68,9 +68,11 @@ func parseBody(lines []string) parsedBody {
 	}
 }
 
-// maskLines marks lines that lie inside fenced code blocks or multi-line HTML comments.
-func maskLines(lines []string) []bool {
-	hidden := make([]bool, len(lines))
+// maskLines strips HTML comments and marks lines inside fenced code blocks or
+// multi-line HTML comments as hidden. CommonMark fenced blocks allow 0-3 leading spaces.
+func maskLines(lines []string) (visible []string, hidden []bool) {
+	visible = make([]string, len(lines))
+	hidden = make([]bool, len(lines))
 	var (
 		fenceChar byte
 		fenceLen  int
@@ -80,41 +82,67 @@ func maskLines(lines []string) []bool {
 	for i, line := range lines {
 		if fenceLen > 0 {
 			hidden[i] = true
-			trimmed := strings.TrimLeft(line, " \t")
-			if closesFence(trimmed, fenceChar, fenceLen) {
+			if trimmed, ok := trimFenceIndent(line); ok && closesFence(trimmed, fenceChar, fenceLen) {
 				fenceChar, fenceLen = 0, 0
 			}
 			continue
 		}
+
+		cur := line
 		if inComment {
-			hidden[i] = true
-			if strings.Contains(line, "-->") {
-				inComment = false
+			_, after, closed := strings.Cut(cur, "-->")
+			if !closed {
+				hidden[i] = true
+				continue
 			}
-			continue
+			inComment = false
+			cur = after
+		}
+
+		// Strip complete single-line HTML comments and check for an unclosed one.
+		cur = stripHTMLComments(cur)
+		if before, _, opened := strings.Cut(cur, "<!--"); opened {
+			inComment = true
+			cur = before
+			if strings.TrimSpace(cur) == "" {
+				hidden[i] = true
+				continue
+			}
 		}
 
 		// A breaking footer may open a fenced block on the same line.
-		check := line
-		if note, ok := breakingFooter(line); ok {
+		check := cur
+		if note, ok := breakingFooter(cur); ok {
 			check = strings.TrimLeftFunc(note, unicode.IsSpace)
 		}
-		if ch, n := opensFence(strings.TrimLeft(check, " \t")); n > 0 {
-			fenceChar, fenceLen = ch, n
-			// Only hide the opening line itself if it wasn't a breaking footer.
-			if check == line {
-				hidden[i] = true
+		if trimmed, ok := trimFenceIndent(check); ok {
+			if ch, n := opensFence(trimmed); n > 0 {
+				fenceChar, fenceLen = ch, n
+				if check == cur {
+					hidden[i] = true
+					continue
+				}
 			}
-			continue
 		}
-		if start := strings.Index(line, "<!--"); start >= 0 && !strings.Contains(line[start+4:], "-->") {
-			inComment = true
-			if strings.TrimSpace(line[:start]) == "" {
-				hidden[i] = true
-			}
+		visible[i] = cur
+	}
+	return visible, hidden
+}
+
+// trimFenceIndent removes up to 3 leading ASCII spaces (CommonMark fenced block rule).
+// Lines starting with 4+ spaces or a tab are indented code blocks, not fences.
+func trimFenceIndent(s string) (string, bool) {
+	spaces := 0
+	for spaces < len(s) && s[spaces] == ' ' {
+		spaces++
+		if spaces > 3 {
+			return "", false
 		}
 	}
-	return hidden
+	if spaces < len(s) && s[spaces] == '\t' {
+		return "", false
+	}
+	return s[spaces:], true
 }
 
 func opensFence(s string) (byte, int) {

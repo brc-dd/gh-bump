@@ -41,8 +41,13 @@ type Revert struct {
 
 var headerRe = regexp.MustCompile(`^(\w+)(?:\(([^()]*)\))?(!)?: (.+)$`)
 
+const maxMessageBytes = 1 << 20 // 1 MiB
+
 // Parse parses a raw commit message. It returns false for non-conventional commits.
 func Parse(message string) (Commit, bool) {
+	if len(message) > maxMessageBytes {
+		message = message[:maxMessageBytes]
+	}
 	lines := normalize(message)
 	header, bodyLines := lines[0], lines[1:]
 	if header == "" {
