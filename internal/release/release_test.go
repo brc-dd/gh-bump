@@ -171,6 +171,7 @@ func (f *fakeAPI) ReleaseByTag(_ context.Context, tag string) (*github.Release, 
 	return nil, nil
 }
 func (f *fakeAPI) CreateRelease(_ context.Context, rel github.NewRelease) (*github.Release, error) {
+	f.ops = append(f.ops, "CreateRelease")
 	r := &github.Release{
 		ID:         f.nextRelID,
 		TagName:    rel.TagName,
@@ -187,6 +188,7 @@ func (f *fakeAPI) CreateRelease(_ context.Context, rel github.NewRelease) (*gith
 	return &cp, nil
 }
 func (f *fakeAPI) UpdateRelease(_ context.Context, id int64, update github.ReleaseUpdate) (*github.Release, error) {
+	f.ops = append(f.ops, "UpdateRelease")
 	for _, r := range f.releases {
 		if r.ID != id {
 			continue
@@ -542,6 +544,89 @@ func TestReleaseWaitWorkflows(t *testing.T) {
 	// SkipWait bypasses failing workflow.
 	if pubs, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main", SkipWait: true, DryRun: true}); err != nil || len(pubs) != 1 {
 		t.Fatalf("SkipWait = %+v, err=%v", pubs, err)
+	}
+}
+
+func TestReleaseSkipsTaggedWithoutReleaseAndResumesDrafts(t *testing.T) {
+	ctx := context.Background()
+	repo, dir := setupRepo(t)
+	writeFile(t, filepath.Join(dir, "CHANGELOG.md"), "# Changelog\n\n## 1.2.1 (2024-05-01)\n\n### Bug Fixes\n\n- legacy fix\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "chore: release v1.2.1")
+	legacySHA, _ := repo.Resolve(ctx, "HEAD")
+	runGit(t, dir, "tag", "v1.2.1")
+
+	// Pre-existing tag with no GitHub Release must be skipped — never waited on,
+	// released, or hooked even if CHANGELOG.md matches.
+	api := newFakeAPI()
+	api.refs["heads/main"] = legacySHA
+	api.refs["tags/v1.2.1"] = legacySHA
+	cfg := &config.Config{
+		Release: config.Release{Wait: []string{"test.yaml"}},
+		Hooks:   config.Hooks{PostTag: []string{"exit 1"}},
+	}
+	planner := &release.Planner{Git: repo, Repo: github.Repo{Owner: "acme", Name: "app"}}
+	releaser := &release.Releaser{Git: repo, API: api, Planner: planner, Config: cfg, Repo: github.Repo{Owner: "acme", Name: "app"}}
+
+	pubs, err := releaser.Run(ctx, release.ReleaseOptions{Base: "main"})
+	if err != nil {
+		t.Fatalf("unexpected error for legacy tag without GitHub Release: %v", err)
+	}
+	if len(pubs) != 0 || len(api.releases) != 0 {
+		t.Fatalf("expected legacy tag to be skipped, got pubs=%+v releases=%+v", pubs, api.releases)
+	}
+
+	// Fresh release creates draft release before creating the git tag.
+	writeFile(t, filepath.Join(dir, "CHANGELOG.md"), "# Changelog\n\n## 1.2.2 (2026-07-01)\n\n### Bug Fixes\n\n- new fix\n\n## 1.2.1 (2024-05-01)\n\n### Bug Fixes\n\n- legacy fix\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "chore: release v1.2.2")
+	head, _ := repo.Resolve(ctx, "HEAD")
+
+	api2 := newFakeAPI()
+	api2.refs["heads/main"] = head
+	cfg2 := &config.Config{}
+	releaser2 := &release.Releaser{Git: repo, API: api2, Planner: planner, Config: cfg2, Repo: github.Repo{Owner: "acme", Name: "app"}}
+	pubs, err = releaser2.Run(ctx, release.ReleaseOptions{Base: "main"})
+	if err != nil || len(pubs) != 1 || pubs[0].Tag != "v1.2.2" {
+		t.Fatalf("fresh release = %+v, err=%v", pubs, err)
+	}
+	createRelIdx, createTagIdx, createRefIdx, updateRelIdx := -1, -1, -1, -1
+	for i, op := range api2.ops {
+		switch op {
+		case "CreateRelease":
+			createRelIdx = i
+		case "CreateTag":
+			createTagIdx = i
+		case "CreateRef:tags/v1.2.2":
+			createRefIdx = i
+		case "UpdateRelease":
+			updateRelIdx = i
+		}
+	}
+	if createRelIdx < 0 || createTagIdx < 0 || createRefIdx < 0 || updateRelIdx < 0 ||
+		!(createRelIdx < createTagIdx && createTagIdx < createRefIdx && createRefIdx < updateRelIdx) {
+		t.Errorf("expected CreateRelease < CreateTag < CreateRef < UpdateRelease, ops=%v", api2.ops)
+	}
+
+	// Recovery 1: crash after CreateRelease and before CreateRef reuses the draft.
+	api3 := newFakeAPI()
+	api3.refs["heads/main"] = head
+	api3.releases = append(api3.releases, &github.Release{ID: 7, TagName: "v1.2.2", Draft: true, Body: "notes"})
+	releaser3 := &release.Releaser{Git: repo, API: api3, Planner: planner, Config: cfg2, Repo: github.Repo{Owner: "acme", Name: "app"}}
+	pubs, err = releaser3.Run(ctx, release.ReleaseOptions{Base: "main"})
+	if err != nil || len(pubs) != 1 || pubs[0].ID != 7 || len(api3.releases) != 1 || api3.releases[0].Draft {
+		t.Fatalf("draft-before-tag recovery = pubs:%+v releases:%+v err:%v", pubs, api3.releases, err)
+	}
+
+	// Recovery 2: crash after CreateRef (e.g. failed post_tag hook) resumes draft.
+	api4 := newFakeAPI()
+	api4.refs["heads/main"] = head
+	api4.refs["tags/v1.2.2"] = head
+	api4.releases = append(api4.releases, &github.Release{ID: 9, TagName: "v1.2.2", Draft: true, Body: "notes"})
+	releaser4 := &release.Releaser{Git: repo, API: api4, Planner: planner, Config: cfg2, Repo: github.Repo{Owner: "acme", Name: "app"}}
+	pubs, err = releaser4.Run(ctx, release.ReleaseOptions{Base: "main"})
+	if err != nil || len(pubs) != 1 || pubs[0].ID != 9 || api4.releases[0].Draft {
+		t.Fatalf("tagged-draft recovery = pubs:%+v releases:%+v err:%v", pubs, api4.releases, err)
 	}
 }
 

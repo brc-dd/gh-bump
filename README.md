@@ -14,7 +14,7 @@ A GitHub CLI extension and GitHub Action for automated versioning, changelogs, r
 1. **Push commits** to your release branch using [Conventional Commits](https://www.conventionalcommits.org/).
 2. **`gh bump pr`** opens (or updates) a single release pull request with bumped version files, updated `CHANGELOG.md`, and any `post_bump` hook outputs (such as lockfile updates). The commit is created via the GitHub API on top of your base branch tip, so it never has merge conflicts.
 3. **Merge the PR** when you're ready to ship.
-4. **`gh bump release`** sees the new untagged version in `CHANGELOG.md`, creates an annotated git tag, creates a draft GitHub Release, runs `post_tag` hooks in a clean worktree of that tag, and publishes the release.
+4. **`gh bump release`** sees the new untagged version in `CHANGELOG.md`, creates a draft GitHub Release and annotated git tag, runs `post_tag` hooks in a clean worktree of that tag, and publishes the release.
 
 ## Install
 
@@ -358,7 +358,7 @@ For **Deno / JSR** publishing, swap the Node/pnpm steps for `denoland/setup-deno
 #### Draft releases & recovery after a failure
 
 - **Drafts & immutable releases:** Set `release.draft: true` in `.github/bump.yml` when a downstream job needs to upload release assets or build attestations before publishing (required when GitHub's Immutable Releases setting is enabled). Use the `release-id` output to upload assets directly to the draft and publish it via `gh api -X PATCH repos/$REPO/releases/$ID -f tag_name=$TAG -F draft=false`.
-- **Re-running after a hook failure:** `gh bump release` creates the tag and a draft release *before* running `post_tag` hooks, and publishes only after every hook succeeds. If a hook fails, fix the issue and re-run the workflow — `gh bump release` detects the unfinished draft, re-runs `post_tag` hooks, and finishes publishing cleanly.
+- **Re-running after a hook failure:** `gh bump release` creates a draft release and tag *before* running `post_tag` hooks, and publishes only after every hook succeeds. If a hook fails, fix the issue and re-run the workflow — `gh bump release` detects the unfinished draft, re-runs `post_tag` hooks, and finishes publishing cleanly.
 
 ## Sponsors
 
