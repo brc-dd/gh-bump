@@ -196,28 +196,11 @@ func (s *releaseRun) releaseBatch(ctx context.Context, tagName, ver string, pars
 		if err != nil {
 			return nil, err
 		}
-		switch {
-		case existing != nil && !existing.Draft:
-			return nil, nil
-		case existing != nil && strings.Contains(existing.Body, readyMarker):
-			return nil, nil
-		case existing != nil:
-			draft = existing
-		}
-	}
-
-	switch {
-	case draft != nil:
-		// Resuming an unfinished draft release on the existing tag commit.
-	case tagged:
-		content, found, err := s.Git.ReadFile(ctx, commit, primary.ChangelogFile)
-		if err != nil || !found {
-			return nil, err
-		}
-		if newest, ok := changelog.Newest(string(content)); !ok || newest != ver {
+		if existing == nil || !existing.Draft || strings.Contains(existing.Body, readyMarker) {
 			return nil, nil
 		}
-	default:
+		draft = existing
+	} else {
 		commit, err = locateReleaseCommit(ctx, s.Git, primary, s.head, ver)
 		if err != nil {
 			return nil, err
@@ -294,6 +277,33 @@ func (s *releaseRun) releaseBatch(ctx context.Context, tagName, ver string, pars
 
 	s.logf("Releasing %s at %s", tagName, shortHash(commit))
 
+	if !primary.Release.SkipGitHubRelease {
+		if draft == nil {
+			existing, err := s.API.ReleaseByTag(ctx, tagName)
+			if err != nil {
+				return nil, err
+			}
+			if existing != nil && existing.Draft {
+				draft = existing
+			}
+		}
+		if draft == nil {
+			draft, err = s.API.CreateRelease(ctx, github.NewRelease{
+				TagName:            tagName,
+				Target:             commit,
+				Name:               tagName,
+				Body:               body,
+				Draft:              true,
+				Prerelease:         rel.Prerelease,
+				DiscussionCategory: primary.Release.DiscussionCategory,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		rel.URL = s.Repo.TagURL(tagName)
+	}
+
 	if !tagged {
 		tagObj, err := s.API.CreateTag(ctx, tagName, tagName, commit)
 		if err != nil {
@@ -307,39 +317,16 @@ func (s *releaseRun) releaseBatch(ctx context.Context, tagName, ver string, pars
 		s.logf("Warning: could not create local tag %s: %v", tagName, err)
 	}
 
-	if primary.Release.SkipGitHubRelease {
-		if !s.opts.SkipHooks {
-			for i, pkg := range pkgs {
-				if err := s.runPostTagHooks(ctx, pkg, rel, pkgNotes[i]); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return rel, nil
-	}
-
-	if draft == nil {
-		draft, err = s.API.CreateRelease(ctx, github.NewRelease{
-			TagName:            tagName,
-			Target:             commit,
-			Name:               tagName,
-			Body:               body,
-			Draft:              true,
-			Prerelease:         rel.Prerelease,
-			DiscussionCategory: primary.Release.DiscussionCategory,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	rel.URL = s.Repo.TagURL(tagName)
-
 	if !s.opts.SkipHooks {
 		for i, pkg := range pkgs {
 			if err := s.runPostTagHooks(ctx, pkg, rel, pkgNotes[i]); err != nil {
 				return nil, err
 			}
 		}
+	}
+
+	if primary.Release.SkipGitHubRelease {
+		return rel, nil
 	}
 
 	update := github.ReleaseUpdate{}
