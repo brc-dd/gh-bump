@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1](https://github.com/brc-dd/gh-bump/compare/v0.3.0...v0.3.1) (2026-12-26)
+
+### Bug Fixes
+
+- **release:** skip pre-existing tags without a GitHub Release ([#8](https://github.com/brc-dd/gh-bump/issues/8)) ([a6223bf](https://github.com/brc-dd/gh-bump/commit/a6223bf5144396d6505eaf4f0d443a67e77035992c7c8e35b8e09e811865f77e))
+
 ## [0.3.0](https://github.com/brc-dd/gh-bump/compare/v0.2.0...v0.3.0) (2026-12-22)
 
 ### Features
